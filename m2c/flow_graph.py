@@ -346,12 +346,12 @@ def normalize_ido_likely_branches(
             if not item.is_branch_likely and item.mnemonic != "b":
                 return False
 
+        before_before_target = instr_before_instr.get(before_target)
+        if before_before_target is not None and before_before_target.has_delay_slot:
+            # Don't transform branches if doing so would introduce a label inside a delay slot.
+            return False
         if not item.is_conditional:
-            before_before_target = instr_before_instr.get(before_target)
-            if before_before_target is not None and before_before_target.has_delay_slot:
-                # Don't treat unconditional branch instructions as branch likelies if
-                # doing so would introduce a label in a delay slot.
-                return False
+            pass
         return True
 
     if arch.arch == Target.ArchEnum.SH:
@@ -522,7 +522,39 @@ def build_blocks(
 
             assert isinstance(next_item, Instruction), "Cannot have two labels in a row"
 
-            if item.is_branch_likely or item.function_target is not None:
+            if item.is_branch_likely:
+                assert isinstance(item.jump_target, JumpTarget)
+                target = item.jump_target.target
+                skip_label = internal_label("bl_dslot_skip", label.names[0])
+                mn_inverted = invert_mips_branch_mnemonic(item.mnemonic[:-1])
+                nop = arch.parse("nop", [], item.meta.derived())
+                block_builder.add_instruction(
+                    arch.parse(
+                        mn_inverted,
+                        item.args[:-1] + [AsmGlobalSymbol(skip_label)],
+                        item.meta.derived(),
+                    )
+                )
+                block_builder.add_instruction(nop)
+                block_builder.new_block()
+                block_builder.add_instruction(next_item.clone())
+                block_builder.add_instruction(
+                    arch.parse("b", [AsmGlobalSymbol(target)], item.meta.derived())
+                )
+                block_builder.add_instruction(nop.clone())
+                block_builder.new_block()
+                block_builder.set_label(label)
+                block_builder.add_instruction(next_item)
+                block_builder.add_instruction(
+                    arch.parse("b", [AsmGlobalSymbol(skip_label)], item.meta.derived())
+                )
+                block_builder.add_instruction(nop.clone())
+                block_builder.new_block()
+                block_builder.set_label(Label.new(skip_label))
+                block_builder.add_instruction(nop.clone())
+                block_builder.new_block()
+                return
+            if item.function_target is not None:
                 # (we could handle these cases too with some care, they're just very
                 # rare so we don't bother)
                 msg = [

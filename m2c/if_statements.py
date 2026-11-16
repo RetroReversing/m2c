@@ -1163,11 +1163,70 @@ def build_switch_between(
     return build_switch_statement(context, jump, switch_cases, switch_index, end)
 
 
-def detect_loop(context: Context, start: Node, end: Node) -> Optional[DoWhileLoop]:
+def _is_early_return_subgraph(
+    node: Node, stop_set: Set[Node], terminal: Node
+) -> bool:
+    """Return True if all paths from `node` hit a ReturnNode without reaching `stop_set` or looping."""
+    if node == terminal or node in stop_set or node.loop is not None:
+        return False
+    if terminal not in node.postdominators:
+        return False
+    visited: Set[Node] = {node}
+    stack: List[Node] = [node]
+    saw_ret = False
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, ReturnNode):
+            saw_ret = True
+            continue
+        if cur == terminal:
+            continue
+        for ch in cur.children():
+            if ch in stop_set or ch.loop is not None:
+                return False
+            if ch != terminal and ch not in visited:
+                visited.add(ch)
+                stack.append(ch)
+    return saw_ret
+
+
+def _always_reaches_or_early_returns(
+    node: Node, target: Node, loop_nodes: Set[Node], terminal: Node
+) -> bool:
+    """Return True if every path from `node` reaches `target` or exits via an early-return DAG."""
+    if node == target:
+        return True
+    if node == terminal:
+        return False
+    stop = loop_nodes | {target}
+    visited: Set[Node] = {node}
+    stack: List[Node] = [node]
+    reached_target = False
+    while stack:
+        cur = stack.pop()
+        for ch in cur.children():
+            if ch == target:
+                reached_target = True
+                continue
+            if ch in loop_nodes and ch not in visited and ch != node:
+                visited.add(ch)
+                stack.append(ch)
+            elif ch not in loop_nodes:
+                if not _is_early_return_subgraph(ch, stop, terminal):
+                    return False
+    return reached_target
+
+
+def detect_loop(
+    context: Context, start: Node, end: Node
+) -> Optional[Tuple[DoWhileLoop, Node]]:
     assert start.loop
 
-    # Find the the condition for the do-while, if it exists
+    # Find the condition for the do-while, if it exists
     condition: Optional[Condition] = None
+    new_end: Optional[Node] = None
+    exit_target: Node = end
+    used_early_ret_fallback = False
     for node in start.loop.backedges:
         if (
             node in start.postdominators
@@ -1178,19 +1237,91 @@ def detect_loop(context: Context, start: Node, end: Node) -> Optional[DoWhileLoo
             assert block_info.branch_condition is not None
             condition = block_info.branch_condition
             new_end = node
+            exit_target = end
             break
-    if not condition:
+
+    if not condition and len(start.loop.backedges) == 1:
+        back_node = next(iter(start.loop.backedges))
+        terminal = context.flow_graph.terminal_node()
+        if (
+            isinstance(back_node, ConditionalNode)
+            and back_node.conditional_edge == start
+            and back_node.fallthrough_edge not in start.loop.nodes
+        ):
+            cand_exit = back_node.fallthrough_edge
+            if end in cand_exit.postdominators:
+                stop_ex = set(start.loop.nodes) | {cand_exit}
+                all_exits_ok = True
+                for u in start.loop.nodes:
+                    for v in u.children():
+                        if v in start.loop.nodes:
+                            continue
+                        if u is back_node and v is cand_exit:
+                            continue
+                        if not _is_early_return_subgraph(v, stop_ex, terminal):
+                            all_exits_ok = False
+                            break
+                    if not all_exits_ok:
+                        break
+                # Confirm backward reachability from back_node reaches start and all loop nodes can reach back_node
+                can_reach_back: Set[Node] = {back_node}
+                changed = True
+                while changed:
+                    changed = False
+                    for u in start.loop.nodes:
+                        if u not in can_reach_back and any(
+                            v in can_reach_back for v in u.children() if v in start.loop.nodes
+                        ):
+                            can_reach_back.add(u)
+                            changed = True
+                if (
+                    all_exits_ok
+                    and start in can_reach_back
+                    and can_reach_back == start.loop.nodes
+                ):
+                    block_info = get_block_info(back_node)
+                    assert block_info.branch_condition is not None
+                    condition = block_info.branch_condition
+                    new_end = back_node
+                    exit_target = cand_exit
+                    used_early_ret_fallback = True
+
+    if not condition or new_end is None:
         return None
 
-    loop_body = build_flowgraph_between(
-        context,
-        start,
-        new_end,
-        skip_loop_detection=True,
-    )
-    emit_node(context, new_end, loop_body)
+    if used_early_ret_fallback:
+        saved_is_void = context.is_void
+        saved_switches = dict(context.switch_nodes)
+        saved_cases = defaultdict(list, {k: list(v) for k, v in context.case_nodes.items()})
+        saved_gotos = set(context.goto_nodes)
+        saved_emitted = set(context.emitted_nodes)
+        saved_warned = context.has_warned
+        try:
+            loop_body = build_flowgraph_between(
+                context,
+                start,
+                new_end,
+                skip_loop_detection=True,
+            )
+            emit_node(context, new_end, loop_body)
+        except AssertionError:
+            context.is_void = saved_is_void
+            context.switch_nodes = saved_switches
+            context.case_nodes = saved_cases
+            context.goto_nodes = saved_gotos
+            context.emitted_nodes = saved_emitted
+            context.has_warned = saved_warned
+            return None
+    else:
+        loop_body = build_flowgraph_between(
+            context,
+            start,
+            new_end,
+            skip_loop_detection=True,
+        )
+        emit_node(context, new_end, loop_body)
 
-    return DoWhileLoop(loop_body, condition)
+    return DoWhileLoop(loop_body, condition), exit_target
 
 
 def build_flowgraph_between(
@@ -1228,12 +1359,13 @@ def build_flowgraph_between(
                 imm_pdom = imm_pdom.immediate_postdominator
 
             # Construct the do-while loop
-            do_while_loop = detect_loop(context, curr_start, imm_pdom)
-            if do_while_loop:
+            loop_res = detect_loop(context, curr_start, imm_pdom)
+            if loop_res is not None:
+                do_while_loop, next_after_loop = loop_res
                 body.add_do_while_loop(do_while_loop)
 
                 # Move on.
-                curr_start = imm_pdom
+                curr_start = next_after_loop
                 continue
 
         # If the current node has already been emitted and is equivalent to
@@ -1267,6 +1399,88 @@ def build_flowgraph_between(
         # The interval to process is [curr_start, curr_start.immediate_postdominator)
         curr_end = curr_start.immediate_postdominator
         assert curr_end is not None
+
+        terminal = context.flow_graph.terminal_node()
+        loop_nodes_ctx = start.loop.nodes if start.loop else set()
+        if (
+            isinstance(curr_start, ConditionalNode)
+            and end != terminal
+            and end not in curr_start.postdominators
+            and (
+                curr_end == terminal
+                or _is_early_return_subgraph(curr_end, {end} | loop_nodes_ctx, terminal)
+            )
+        ):
+            c_edge = curr_start.conditional_edge
+            f_edge = curr_start.fallthrough_edge
+            if _is_early_return_subgraph(c_edge, {end, f_edge} | loop_nodes_ctx, terminal) and (
+                end in f_edge.postdominators
+                or (loop_nodes_ctx and _always_reaches_or_early_returns(f_edge, end, loop_nodes_ctx, terminal))
+            ):
+                binfo = get_block_info(curr_start)
+                assert binfo.branch_condition is not None
+                ret_body = build_flowgraph_between(context, c_edge, terminal)
+                body.add_if_else(IfElseStatement(binfo.branch_condition, ret_body, None))
+                curr_start = f_edge
+                continue
+            if _is_early_return_subgraph(f_edge, {end, c_edge} | loop_nodes_ctx, terminal) and (
+                end in c_edge.postdominators
+                or (loop_nodes_ctx and _always_reaches_or_early_returns(c_edge, end, loop_nodes_ctx, terminal))
+            ):
+                binfo = get_block_info(curr_start)
+                assert binfo.branch_condition is not None
+                ret_body = build_flowgraph_between(context, f_edge, terminal)
+                body.add_if_else(IfElseStatement(binfo.branch_condition.negated(), ret_body, None))
+                curr_start = c_edge
+                continue
+            if (
+                loop_nodes_ctx
+                and f_edge in loop_nodes_ctx
+                and f_edge != c_edge
+                and (
+                    end == f_edge
+                    or end in f_edge.postdominators
+                    or _always_reaches_or_early_returns(f_edge, end, loop_nodes_ctx, terminal)
+                )
+                and _always_reaches_or_early_returns(c_edge, f_edge, loop_nodes_ctx, terminal)
+            ):
+                binfo = get_block_info(curr_start)
+                assert binfo.branch_condition is not None
+                if_body = build_flowgraph_between(context, c_edge, f_edge)
+                body.add_if_else(IfElseStatement(binfo.branch_condition, if_body, None))
+                curr_start = f_edge
+                continue
+            if (
+                loop_nodes_ctx
+                and c_edge in loop_nodes_ctx
+                and c_edge != f_edge
+                and (
+                    end == c_edge
+                    or end in c_edge.postdominators
+                    or _always_reaches_or_early_returns(c_edge, end, loop_nodes_ctx, terminal)
+                )
+                and _always_reaches_or_early_returns(f_edge, c_edge, loop_nodes_ctx, terminal)
+            ):
+                binfo = get_block_info(curr_start)
+                assert binfo.branch_condition is not None
+                if_body = build_flowgraph_between(context, f_edge, c_edge)
+                body.add_if_else(IfElseStatement(binfo.branch_condition.negated(), if_body, None))
+                curr_start = c_edge
+                continue
+            if (
+                loop_nodes_ctx
+                and c_edge != end
+                and f_edge != end
+                and _always_reaches_or_early_returns(c_edge, end, loop_nodes_ctx, terminal)
+                and _always_reaches_or_early_returns(f_edge, end, loop_nodes_ctx, terminal)
+            ):
+                binfo = get_block_info(curr_start)
+                assert binfo.branch_condition is not None
+                if_body = build_flowgraph_between(context, c_edge, end)
+                else_body = build_flowgraph_between(context, f_edge, end)
+                body.add_if_else(IfElseStatement(binfo.branch_condition, if_body, else_body))
+                curr_start = end
+                continue
 
         # For nodes with branches, curr_end is not a direct successor of curr_start
 

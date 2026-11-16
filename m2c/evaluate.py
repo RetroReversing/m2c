@@ -735,6 +735,30 @@ def handle_conditional_move(args: InstrArgs, nonzero: bool) -> Expression:
     )
 
 
+def _extract_const_mul_factor(expr: Expression) -> Optional[Tuple[Expression, int]]:
+    """Recognize linear constant-multiplier shift-add trees (e.g. `((q << 12) - q) << 4) + q` -> `(q, 65521)`)."""
+    ex = early_unwrap_ints(expr)
+    if isinstance(ex, BinaryOp):
+        if ex.op == "*" and isinstance(early_unwrap_ints(ex.right), Literal):
+            return early_unwrap_ints(ex.left), early_unwrap_ints(ex.right).value  # type: ignore
+        if ex.op == "<<" and isinstance(early_unwrap_ints(ex.right), Literal):
+            sub = _extract_const_mul_factor(ex.left)
+            if sub is not None:
+                return sub[0], sub[1] << early_unwrap_ints(ex.right).value  # type: ignore
+            return early_unwrap_ints(ex.left), 1 << early_unwrap_ints(ex.right).value  # type: ignore
+        if ex.op in ("+", "-"):
+            lf = _extract_const_mul_factor(ex.left)
+            rf = _extract_const_mul_factor(ex.right)
+            if lf is None:
+                lf = (early_unwrap_ints(ex.left), 1)
+            if rf is None:
+                rf = (early_unwrap_ints(ex.right), 1)
+            if lf[0] == rf[0]:
+                coeff = lf[1] + rf[1] if ex.op == "+" else lf[1] - rf[1]
+                return lf[0], coeff
+    return None
+
+
 def fold_divmod(original_expr: BinaryOp) -> BinaryOp:
     """
     Return a new BinaryOp instance if this one can be simplified to a single / or % op.
@@ -800,7 +824,22 @@ def fold_divmod(original_expr: BinaryOp) -> BinaryOp:
                 right=Literal(new_denom),
             )
 
-    # Detect `%`: (x - ((x / y) * y)) --> x % y
+    # Detect `%`: (x - ((x / y) * y)) or `(x - shift_add(x / y, y))` --> x % y
+    if expr.op == "-":
+        sa = _extract_const_mul_factor(right_expr)
+        if sa is not None and sa[1] > 1:
+            div_expr = early_unwrap_ints(sa[0])
+            mod_val = sa[1]
+            if (
+                isinstance(div_expr, BinaryOp)
+                and early_unwrap_ints(div_expr.left) == left_expr
+                and isinstance(early_unwrap_ints(div_expr.right), Literal)
+            ):
+                d_val = early_unwrap_ints(div_expr.right).value  # type: ignore
+                if (div_expr.op == "/" and d_val == mod_val) or (
+                    div_expr.op == ">>" and (1 << d_val) == mod_val
+                ):
+                    return BinaryOp.int(left=left_expr, op="%", right=Literal(mod_val))
     if expr.op == "-" and isinstance(right_expr, BinaryOp) and right_expr.op == "*":
         div_expr = early_unwrap_ints(right_expr.left)
         mod_base = early_unwrap_ints(right_expr.right)
@@ -936,7 +975,10 @@ def fold_divmod(original_expr: BinaryOp) -> BinaryOp:
         return None
 
     if expr.op in mult_high_ops and isinstance(right_expr, Literal):
-        denom = round_div(1 << (32 + divisor_shift), right_expr.value)
+        m_val = right_expr.value
+        if m_val < 0 and (expr.op == "MULTU_HI" or divisor_shift > 0):
+            m_val &= 0xFFFFFFFF
+        denom = round_div(1 << (32 + divisor_shift), m_val)
         if denom is not None:
             return BinaryOp.int(
                 left=left_expr,

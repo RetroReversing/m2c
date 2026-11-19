@@ -198,6 +198,213 @@ glabel flt_two31
         self.assertNotIn("0x80000000", out_ret)
         self.assertIn("(u32)", out_ret)
 
+    def test_wave30_shared_hi_multi_lo(self) -> None:
+        asm = """
+glabel shared_hi_fn
+  lui $v0, 0x4008
+  lwc1 $f0, %lo(symA)($v0)
+  addiu $a0, $v0, %lo(symC)
+  swc1 $f0, %lo(symB)($v0)
+  jal helper_fn
+  nop
+  jr $ra
+  nop
+"""
+        ctx = """
+typedef float f32;
+extern f32 symA;
+extern f32 symB;
+extern f32 symC;
+extern void helper_fn(f32 *);
+"""
+        with tempfile.TemporaryDirectory(prefix="m2c_w30_hi_") as td:
+            cp = Path(td) / "ctx.c"
+            cp.write_text(ctx, encoding="utf-8")
+            out = _run_m2c(asm, ["--target", "mips-gcc-c", "--valid-syntax", "--no-unk-inference", "--globals", "none", "--context", str(cp)])
+        self.assertIn("symB = symA;", out)
+        self.assertIn("helper_fn(&symC);", out)
+        self.assertNotIn("M2C_FIELD", out)
+
+    def test_wave30_typed_pointer_stride_scaling(self) -> None:
+        asm = """
+glabel stride_fn
+  la $v0, g_tbl
+  li $v1, 0
+.L_loop:
+  lw $t0, 0($v0)
+  sw $t0, 0($a0)
+  addiu $v1, $v1, 1
+  slti $a1, $v1, 4
+  bnez $a1, .L_loop
+  addiu $v0, $v0, 0x88
+  jr $ra
+  nop
+"""
+        ctx = "typedef int s32;\nextern s32 g_tbl;\n"
+        with tempfile.TemporaryDirectory(prefix="m2c_w30_st_") as td:
+            cp = Path(td) / "ctx.c"
+            cp.write_text(ctx, encoding="utf-8")
+            out = _run_m2c(asm, ["--target", "mips-gcc-c", "--valid-syntax", "--no-unk-inference", "--globals", "none", "--context", str(cp)])
+        self.assertIn("+= 0x22;", out)
+        self.assertNotIn("+= 0x88;", out)
+
+    def test_wave30_modinv_ptr_diff_div(self) -> None:
+        asm = """
+glabel modinv_fn
+  subu $v0, $a0, $a1
+  lui $v1, 0x5555
+  ori $v1, $v1, 0x5555
+  mult $v0, $v1
+  mflo $v0
+  negu $v0, $v0
+  sra $v0, $v0, 3
+  lui $t0, 0xb6db
+  ori $t0, $t0, 0x6db7
+  mult $a2, $t0
+  mflo $v1
+  sra $v1, $v1, 3
+  addu $v0, $v0, $v1
+  jr $ra
+  nop
+"""
+        out = _run_m2c(asm, ["--target", "mips-gcc-c", "--valid-syntax"])
+        self.assertIn("/ 24", out)
+        self.assertIn("/ 56", out)
+        self.assertNotIn("0x55555555", out)
+        self.assertNotIn("0xB6DB6DB7", out)
+
+    def test_wave30_prologue_u8_u16_promotion(self) -> None:
+        asm = """
+glabel promo_fn
+  andi $s0, $a0, 0xff
+  andi $s1, $a1, 0xffff
+  sltiu $v0, $s0, 5
+  beqz $v0, .L_end
+  nop
+  addu $v0, $s0, $s1
+  jr $ra
+  nop
+.L_end:
+  jr $ra
+  li $v0, 0
+"""
+        out = _run_m2c(asm, ["--target", "mips-gcc-c", "--valid-syntax"])
+        self.assertRegex(out, r"promo_fn\(u8 arg0,\s*u16 arg1\)")
+        self.assertNotIn("0xFF", out)
+
+    def test_wave30_cross_block_dom_stack_arg(self) -> None:
+        asm = """
+glabel dom_stk_fn
+  addiu $sp, $sp, -0x28
+  sw $ra, 0x24($sp)
+  sw $s0, 0x20($sp)
+  move $s0, $a1
+  sw $s0, 0x10($sp)
+  beqz $a0, .L_alt
+  move $a1, $a0
+  li $a0, 1
+  jal ext_5arg
+  nop
+  b .L_done
+  nop
+.L_alt:
+  li $a0, 2
+  jal ext_5arg
+  nop
+.L_done:
+  lw $s0, 0x20($sp)
+  lw $ra, 0x24($sp)
+  jr $ra
+  addiu $sp, $sp, 0x28
+"""
+        ctx = "typedef int s32;\nextern void ext_5arg(s32, s32, s32, s32, s32);\n"
+        with tempfile.TemporaryDirectory(prefix="m2c_w30_stk_") as td:
+            cp = Path(td) / "ctx.c"
+            cp.write_text(ctx, encoding="utf-8")
+            out = _run_m2c(asm, ["--target", "mips-gcc-c", "--valid-syntax", "--context", str(cp)])
+        self.assertNotIn("Unable to find stack arg", out)
+
+    def test_wave30_trivial_return_collapse(self) -> None:
+        asm = """
+glabel ret_collapse_fn
+  beqz $a0, .L_ret_neg
+  nop
+  beqz $a1, .L_ret_neg
+  nop
+  jr $ra
+  li $v0, 1
+.L_ret_neg:
+  jr $ra
+  li $v0, -1
+"""
+        out = _run_m2c(asm, ["--target", "mips-gcc-c", "--valid-syntax"])
+        self.assertNotIn("goto", out)
+        self.assertNotIn("Duplicate return node", out)
+        self.assertIn("return -1;", out)
+
+    def test_wave30_hoisted_gcc_ftu_double(self) -> None:
+        asm = """
+glabel ftu_dbl_hoist
+  beqz $a0, .L_exit
+  lui $a1, 0x8000
+  la $v1, g_voices
+.L_loop:
+  lbu $v0, 8($v1)
+  beqzl $v0, .L_next
+  addiu $a0, $a0, -1
+  ldc1 $f0, 0($v1)
+  lui $at, %hi(dbl_2e31)
+  ldc1 $f2, %lo(dbl_2e31)($at)
+  lw $v0, 12($v1)
+  c.le.d $f2, $f0
+  nop
+  bc1t .L_big
+  sw $v0, 16($v1)
+  trunc.w.d $f2, $f0
+  mfc1 $v0, $f2
+  j .L_join
+  sw $v0, 12($v1)
+.L_big:
+  sub.d $f0, $f0, $f2
+  trunc.w.d $f2, $f0
+  mfc1 $v0, $f2
+  or $v0, $v0, $a1
+  sw $v0, 12($v1)
+.L_join:
+  addiu $a0, $a0, -1
+.L_next:
+  bnez $a0, .L_loop
+  addiu $v1, $v1, 0x60
+.L_exit:
+  jr $ra
+  nop
+
+.section .rodata
+glabel dbl_2e31
+  .word 0x41e00000
+  .word 0x00000000
+"""
+        out = _run_m2c(asm, ["--target", "mips-gcc-c", "--valid-syntax"])
+        self.assertNotIn("dbl_2e31", out)
+        self.assertNotIn("0x80000000", out)
+        self.assertIn("(u32)", out)
+
+    def test_wave30_synth_structs_flag(self) -> None:
+        asm = """
+glabel synth_fn
+  lw $v0, 0x10($a0)
+  lwc1 $f0, 0x14($a0)
+  sw $v0, 0x8($a0)
+  cvt.s.w $f2, $v0
+  add.s $f0, $f0, $f2
+  jr $ra
+  swc1 $f0, 0x14($a0)
+"""
+        out = _run_m2c(asm, ["--target", "mips-gcc-c", "--valid-syntax", "--no-unk-inference", "--globals", "none", "--synth-structs"])
+        self.assertIn("typedef struct M2cAutoStruct_synth_fn_arg0", out)
+        self.assertIn("arg0->f_0x14", out)
+        self.assertNotIn("M2C_FIELD", out)
+
 
 if __name__ == "__main__":
     unittest.main()

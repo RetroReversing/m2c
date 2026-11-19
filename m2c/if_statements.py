@@ -35,9 +35,11 @@ from .translate import (
     Literal,
     Statement as TrStatement,
     SwitchControl,
+    early_unwrap,
     early_unwrap_ints,
     format_expr,
     get_block_info,
+    is_trivial_expression,
     simplify_condition,
 )
 from .types import Type
@@ -410,6 +412,37 @@ def label_for_node(context: Context, node: Node) -> str:
         return f"block_{node.block.index}"
 
 
+def _resolve_trivial_return_node(node: Node) -> Optional[ReturnNode]:
+    """Return the terminal ReturnNode if `node` is a trivial constant/void return (or empty jump to one)."""
+    cur: Node = node
+    for _ in range(2):
+        if isinstance(cur, ReturnNode):
+            if cur.block.is_safeguard:
+                return None
+            info = cur.block.block_info
+            if info is None or not isinstance(info, BlockInfo):
+                return None
+            if info.statements_to_write():
+                return None
+            if info.return_value is not None and not is_trivial_expression(
+                early_unwrap(info.return_value)
+            ):
+                return None
+            return cur
+        if isinstance(cur, BasicNode) and not cur.block.is_safeguard:
+            info = cur.block.block_info
+            if info is None or not isinstance(info, BlockInfo):
+                return None
+            if info.statements_to_write():
+                return None
+            succ = cur.successor
+            if isinstance(succ, ReturnNode) and succ.parents == [cur]:
+                cur = succ
+                continue
+        return None
+    return None
+
+
 def emit_node(context: Context, node: Node, body: Body) -> bool:
     """
     Try to emit a node for the first time, together with a label for it.
@@ -431,9 +464,10 @@ def emit_node(context: Context, node: Node, body: Body) -> bool:
             emit_goto(context, node, body)
             return False
         else:
-            body.add_comment(
-                f"Duplicate return node #{node.name()}. Try simplifying control flow for better match"
-            )
+            if _resolve_trivial_return_node(node) is None or not context.fmt.valid_syntax:
+                body.add_comment(
+                    f"Duplicate return node #{node.name()}. Try simplifying control flow for better match"
+                )
     else:
         body.add_statement(LabelStatement(context, node))
         context.emitted_nodes.add(node)
@@ -446,6 +480,11 @@ def emit_node(context: Context, node: Node, body: Body) -> bool:
 
 def emit_goto(context: Context, target: Node, body: Body) -> None:
     assert not isinstance(target, TerminalNode), "cannot goto a TerminalNode"
+    if context.fmt.valid_syntax:
+        ret_node = _resolve_trivial_return_node(target)
+        if ret_node is not None:
+            emit_return(context, ret_node, body)
+            return
     label = label_for_node(context, target)
     context.goto_nodes.add(target)
     body.add_statement(SimpleStatement(f"goto {label};", is_jump=True))

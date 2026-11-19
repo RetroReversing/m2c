@@ -4,11 +4,12 @@ import contextlib
 from dataclasses import dataclass
 import gc
 import io
+import re
 import sys
 import tempfile
 import traceback
 from pathlib import Path
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Optional, Set, Tuple, Union
 
 from .c_types import build_typemap, dump_typemap
 from .compiler_detect import detect_mips_compiler
@@ -343,6 +344,8 @@ def run(options: Options) -> int:
 
             assert decomp.state.info is not None
             function_text = get_function_text(decomp.state.info, options)
+            if options.synth_structs and options.valid_syntax:
+                function_text = _synthesize_structs_in_c(function_text, function.name)
             print(function_text)
 
         except Exception as e:
@@ -355,6 +358,204 @@ def run(options: Options) -> int:
             print(line)
 
     return return_code
+
+
+_M2C_FIELD_RE = re.compile(
+    r"M2C_FIELD\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*,\s*([^,]+?)\s*,\s*(0x[0-9A-Fa-f]+|-?\d+)\s*\)"
+)
+
+
+def _strip_outer_ptr_field_type(ptr_type_str: str) -> Optional[Tuple[str, int, int, str]]:
+    """Map an `M2C_FIELD(..., T *, off)` pointer type to `(c_type_decl_fmt, size, align, kind)`."""
+    ts = " ".join(ptr_type_str.split())
+    if not ts.endswith("*"):
+        return None
+    inner = ts[:-1].strip()
+    if inner in ("s8", "u8"):
+        return (inner, 1, 1, inner)
+    if inner in ("s16", "u16"):
+        return (inner, 2, 2, inner)
+    if inner in ("s32", "u32", "f32"):
+        return (inner, 4, 4, inner)
+    if inner == "f64":
+        return (inner, 8, 8, inner)
+    if inner.endswith("*") and "M2C_" not in inner and "?" not in inner:
+        return (inner, 4, 4, "ptr")
+    return None
+
+
+def _synthesize_structs_in_c(fn_text: str, fn_name: str) -> str:
+    """Promote simple `M2C_FIELD(base, T *, off)` clusters into real C typedef structs."""
+    if "M2C_FIELD(" not in fn_text:
+        return fn_text
+    lines = fn_text.splitlines()
+    brace_idx = next((i for i, l in enumerate(lines) if "{" in l), None)
+    if brace_idx is None:
+        return fn_text
+
+    header_str = "\n".join(lines[: brace_idx + 1])
+    body_str = "\n".join(lines[brace_idx + 1 :])
+
+    accesses: Dict[str, Dict[int, Tuple[str, int, int, str]]] = {}
+    conflict_bases: Set[str] = set()
+    for m in _M2C_FIELD_RE.finditer(body_str):
+        base, ptype, off_s = m.group(1), m.group(2), m.group(3)
+        off = int(off_s, 0)
+        if off < 0:
+            conflict_bases.add(base)
+            continue
+        parsed_t = _strip_outer_ptr_field_type(ptype)
+        if parsed_t is None:
+            conflict_bases.add(base)
+            continue
+        bmap = accesses.setdefault(base, {})
+        if off in bmap:
+            old_t = bmap[off]
+            if old_t != parsed_t:
+                if old_t[1] != parsed_t[1] or "f" in old_t[3] or "f" in parsed_t[3]:
+                    conflict_bases.add(base)
+                elif parsed_t[3] == "ptr":
+                    bmap[off] = parsed_t
+        else:
+            bmap[off] = parsed_t
+
+    if not accesses:
+        return fn_text
+
+    typedefs: List[str] = []
+    sanitized_fn = re.sub(r"[^A-Za-z0-9_]", "_", fn_name)
+
+    for base, flds in sorted(accesses.items()):
+        if base in conflict_bases:
+            continue
+        decl_pat = re.compile(
+            rf"(?:(?<=^)|(?<=[\s(,;]))((?:void|s32|u32|s16|u16|s8|u8|f32|f64|M2C_UNK)\s*\*?)\s*\b{re.escape(base)}\b(?=\s*[,);])",
+            re.M,
+        )
+        dm = decl_pat.search(header_str) or decl_pat.search(body_str)
+        if not dm:
+            continue
+        raw_decl_t = " ".join(dm.group(1).split())
+        if raw_decl_t in ("void *", "M2C_UNK *", "s8 *", "u8 *", "s32", "u32"):
+            elem_sz = 1
+        elif raw_decl_t in ("s16 *", "u16 *"):
+            elem_sz = 2
+        elif raw_decl_t in ("s32 *", "u32 *", "f32 *"):
+            elem_sz = 4
+        elif raw_decl_t == "f64 *":
+            elem_sz = 8
+        else:
+            continue
+
+        body_no_fields = _M2C_FIELD_RE.sub("", body_str)
+        if re.search(rf"\*\s*(?:\(\s*)?\b{re.escape(base)}\b", body_no_fields):
+            continue
+        if re.search(rf"\b{re.escape(base)}\s*(?:\[|<<|>>|\*|/|%|&|\^|\|)", body_no_fields):
+            continue
+
+        stride_bytes: Optional[int] = None
+        stride_pats_0 = re.findall(rf"\b{re.escape(base)}\s*\+=\s*(0x[0-9A-Fa-f]+|\d+)\s*;", body_str)
+        stride_pats_1 = re.findall(
+            rf"\b{re.escape(base)}\s*=\s*\([^)]+\)\s*\(\(\s*unsigned char\s*\*\s*\)\s*{re.escape(base)}\s*\+\s*(0x[0-9A-Fa-f]+|\d+)\s*\)\s*;",
+            body_str,
+        )
+        strides_found = [int(x, 0) * elem_sz for x in stride_pats_0] + [int(x, 0) for x in stride_pats_1]
+        if len(set(strides_found)) == 1:
+            stride_bytes = strides_found[0]
+        elif len(set(strides_found)) > 1:
+            continue
+
+        if re.search(
+            rf"\(\s*(?:[^)]*\b)?{re.escape(base)}\s*(?:\+|-)\s*(?!(?:0x[0-9A-Fa-f]+|\d+)\b)",
+            body_no_fields,
+        ):
+            continue
+
+        if len(flds) < 2 and stride_bytes is None:
+            continue
+
+        sorted_offs = sorted(flds.items())
+        cur = 0
+        struct_lines = []
+        valid_layout = True
+        max_align = 1
+        pad_idx = 0
+        for off, (cdecl, fsz, falign, _) in sorted_offs:
+            if off < cur or (off % falign) != 0:
+                valid_layout = False
+                break
+            max_align = max(max_align, falign)
+            if cur < off:
+                struct_lines.append(f"    u8 pad_{pad_idx:X}[0x{off - cur:X}];")
+                pad_idx += 1
+                cur = off
+            if cdecl.endswith("*"):
+                struct_lines.append(f"    {cdecl}f_0x{off:X};")
+            else:
+                struct_lines.append(f"    {cdecl} f_0x{off:X};")
+            cur += fsz
+
+        if not valid_layout:
+            continue
+
+        padded_end = (cur + max_align - 1) & ~(max_align - 1)
+        if stride_bytes is not None:
+            if stride_bytes < padded_end or (stride_bytes % max_align) != 0:
+                continue
+            if stride_bytes > cur:
+                struct_lines.append(f"    u8 pad_end[0x{stride_bytes - cur:X}];")
+                cur = stride_bytes
+
+        sim_off = 0
+        for off, (_, fsz, falign, _) in sorted_offs:
+            if sim_off < off:
+                sim_off = off
+            sim_off = (sim_off + falign - 1) & ~(falign - 1)
+            if sim_off != off:
+                valid_layout = False
+                break
+            sim_off += fsz
+        if not valid_layout:
+            continue
+
+        sname = f"M2cAutoStruct_{sanitized_fn}_{base}"
+        typedefs.append("typedef struct " + sname + " {\n" + "\n".join(struct_lines) + "\n} " + sname + ";\n")
+
+        header_str = re.sub(
+            rf"(?:(?<=^)|(?<=[\s(,;]))(?:void|s32|u32|s16|u16|s8|u8|f32|f64|M2C_UNK)\s*\*?\s*\b{re.escape(base)}\b(?=\s*[,);])",
+            f"{sname} *{base}",
+            header_str,
+        )
+        body_str = re.sub(
+            rf"^(\s*)(?:void|s32|u32|s16|u16|s8|u8|f32|f64|M2C_UNK)\s*\*?\s*\b{re.escape(base)}\s*;",
+            rf"\1{sname} *{base};",
+            body_str,
+            flags=re.M,
+        )
+
+        def _repl_field(fm: re.Match[str], cur_base: str = base) -> str:
+            if fm.group(1) != cur_base:
+                return fm.group(0)
+            ov = int(fm.group(3), 0)
+            return f"{cur_base}->f_0x{ov:X}"
+
+        body_str = _M2C_FIELD_RE.sub(_repl_field, body_str)
+
+        if stride_bytes is not None:
+            body_str = re.sub(
+                rf"\b{re.escape(base)}\s*\+=\s*(?:0x[0-9A-Fa-f]+|\d+)\s*;",
+                f"{base} += 1;",
+                body_str,
+            )
+            body_str = re.sub(
+                rf"\b{re.escape(base)}\s*=\s*\([^)]+\)\s*\(\(\s*unsigned char\s*\*\s*\)\s*{re.escape(base)}\s*\+\s*(?:0x[0-9A-Fa-f]+|\d+)\s*\)\s*;",
+                f"{base} += 1;",
+                body_str,
+            )
+
+    if not typedefs:
+        return fn_text
+    return "\n".join(typedefs) + "\n" + header_str + "\n" + body_str
 
 
 def parse_flags(flags: List[str]) -> Options:
@@ -631,6 +832,13 @@ def parse_flags(flags: List[str]) -> Options:
         help="Automatically fingerprint the MIPS compiler family (gcc295, ido53, kmc_asn64, hand_asm) from input assembly and select matching target rules.",
     )
     group.add_argument(
+        "--synth-structs",
+        dest="synth_structs",
+        action="store_true",
+        default=False,
+        help="Auto-synthesize anonymous typedef structs from M2C_FIELD accesses on pointer parameters/locals (requires --valid-syntax).",
+    )
+    group.add_argument(
         "--passes",
         "-P",
         dest="passes",
@@ -830,6 +1038,7 @@ def parse_flags(flags: List[str]) -> Options:
         disable_gc=args.disable_gc,
         union_field_overrides=union_field_overrides,
         detect_compiler=args.detect_compiler,
+        synth_structs=args.synth_structs,
     )
 
 

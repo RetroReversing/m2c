@@ -1027,6 +1027,7 @@ class BinaryOp(Condition):
     op: str
     right: Expression
     type: Type
+    is_byte_ptr_add: bool = field(default=False, compare=False)
 
     @staticmethod
     def int(left: Expression, op: str, right: Expression) -> BinaryOp:
@@ -1204,7 +1205,13 @@ class BinaryOp(Condition):
         ):
             if self.op == "+":
                 neg = Literal(value=-right_expr.value, type=right_expr.type)
-                sub = BinaryOp(op="-", left=self.left, right=neg, type=self.type)
+                sub = BinaryOp(
+                    op="-",
+                    left=self.left,
+                    right=neg,
+                    type=self.type,
+                    is_byte_ptr_add=self.is_byte_ptr_add,
+                )
                 return sub
             if self.op in ("&", "|"):
                 neg = Literal(value=~right_expr.value, type=right_expr.type)
@@ -1220,6 +1227,26 @@ class BinaryOp(Condition):
         adj = self.normalize_for_formatting()
         if adj is not self:
             return adj.format(fmt)
+
+        if (
+            fmt.valid_syntax
+            and self.op == "&"
+            and isinstance(right_expr, Literal)
+            and not isinstance(left_expr, ErrorExpr)
+            and (
+                (
+                    right_expr.value == 0xFF
+                    and left_expr.type.get_size_bits() == 8
+                    and left_expr.type.is_unsigned()
+                )
+                or (
+                    right_expr.value == 0xFFFF
+                    and left_expr.type.get_size_bits() == 16
+                    and left_expr.type.is_unsigned()
+                )
+            )
+        ):
+            return left_expr.format(fmt)
 
         if (
             self.is_comparison()
@@ -1238,6 +1265,30 @@ class BinaryOp(Condition):
         # type information: end-of-array pointers are particularly bad.)
         if self.op in ("==", "!=") and isinstance(right_expr, Literal):
             right_expr = elide_literal_casts(as_type(right_expr, left_expr.type, True))
+
+        # Scale constant byte offsets on typed pointers under --valid-syntax so
+        # `s32 *p; p + 0x10` becomes `p + 4` instead of advancing by 0x40 bytes.
+        if (
+            fmt.valid_syntax
+            and self.is_byte_ptr_add
+            and self.op in ("+", "-")
+            and isinstance(right_expr, Literal)
+            and left_expr.type.is_pointer_or_array()
+        ):
+            target = left_expr.type.get_pointer_target()
+            target_size = target.get_size_bytes() if target is not None else None
+            if target_size is not None and target_size > 1:
+                if right_expr.value % target_size == 0:
+                    right_expr = Literal(
+                        right_expr.value // target_size,
+                        type=right_expr.type,
+                        elide_cast=right_expr.elide_cast,
+                    )
+                else:
+                    ptr_t_str = left_expr.type.format(fmt)
+                    lhs_str = left_expr.format(fmt)
+                    rhs_str = right_expr.format(fmt)
+                    return f"(({ptr_t_str})((unsigned char *){lhs_str} {self.op} {rhs_str}))"
 
         # For commutative, left-associative operations, strip unnecessary parentheses.
         lhs = left_expr.format(fmt)
@@ -2403,6 +2454,7 @@ class BlockInfo:
     branch_condition: Optional[Condition]
     final_register_states: RegInfo
     has_function_call: bool
+    final_subroutine_args: Dict[int, Expression] = field(default_factory=dict)
 
     def __str__(self) -> str:
         newline = "\n\t"
@@ -2683,8 +2735,46 @@ class InstrArgs:
             return self.full_imm(index)
         raise DecompFailure(f"Bad function call operand {arg}")
 
+    @staticmethod
+    def _is_pure_hi_base(base_raw: Optional[Expression], hi_ref: RawSymbolRef) -> bool:
+        if base_raw is None:
+            return False
+        uw = early_unwrap(base_raw)
+        if isinstance(uw, Literal) and (uw.value & 0xFFFF) == 0:
+            return True
+        if isinstance(uw, AddressOf) and isinstance(uw.expr, GlobalSymbol):
+            # When base already came from %hi(same_sym) with offset 0, let upstream strip_macros handle it.
+            return hi_ref.offset != 0 or hi_ref.sym.symbol_name != uw.expr.c_symbol_name
+        if isinstance(uw, (PlannedPhiExpr, NaivePhiExpr)) and uw.sources:
+            for src in uw.sources:
+                if not isinstance(src, InstrRef):
+                    return False
+                ins = src.instruction
+                if ins.mnemonic == "lui":
+                    continue
+                if (
+                    ins.mnemonic == "li"
+                    and len(ins.args) >= 2
+                    and isinstance(ins.args[1], AsmLiteral)
+                    and (ins.args[1].value & 0xFFFF) == 0
+                ):
+                    continue
+                return False
+            return True
+        return False
+
     def memory_ref(self, index: int) -> Union[AddressMode, RawSymbolRef]:
-        ret = strip_macros(self.raw_arg(index))
+        raw = self.raw_arg(index)
+        if (
+            isinstance(raw, AsmAddressMode)
+            and isinstance(raw.addend, Macro)
+            and raw.addend.macro_name in ("lo", "l")
+        ):
+            hi_ref = parse_symbol_ref(raw.addend.argument)
+            if hi_ref is not None and self._is_pure_hi_base(self.regs.get_raw(raw.base), hi_ref):
+                return hi_ref
+
+        ret = strip_macros(raw)
 
         # For MIPS, we want to allow "lw $v0, symbol + 4", which is outputted by
         # some disassemblers (like IDA) even though it isn't valid assembly.
@@ -2884,6 +2974,28 @@ def format_assignment(
         elif is_dest(late_unwrap(source.right)) and source.op in ASSOCIATIVE_OPS:
             rhs = source.left
         if rhs is not None:
+            rhs_uw = late_unwrap(rhs)
+            if (
+                fmt.valid_syntax
+                and source.is_byte_ptr_add
+                and source.op in ("+", "-")
+                and isinstance(rhs_uw, Literal)
+                and dest.type.is_pointer_or_array()
+            ):
+                target = dest.type.get_pointer_target()
+                target_size = target.get_size_bytes() if target is not None else None
+                if target_size is not None and target_size > 1:
+                    dest_str = dest.format(fmt)
+                    if rhs_uw.value % target_size == 0:
+                        scaled = Literal(
+                            rhs_uw.value // target_size,
+                            type=rhs_uw.type,
+                            elide_cast=rhs_uw.elide_cast,
+                        )
+                        return f"{dest_str} {source.op}= {format_expr(scaled, fmt)};"
+                    ptr_t_str = dest.type.format(fmt)
+                    rhs_str = format_expr(rhs_uw, fmt)
+                    return f"{dest_str} = ({ptr_t_str})((unsigned char *){dest_str} {source.op} {rhs_str});"
             return f"{dest.format(fmt)} {source.op}= {format_expr(rhs, fmt)};"
     return f"{dest.format(fmt)} = {format_expr(source, fmt)};"
 
@@ -3164,6 +3276,21 @@ def strip_macros(arg: Argument) -> Argument:
         )
     else:
         return arg
+
+
+def _has_call_until_dominator(node: Node, dom: Node) -> bool:
+    seen = {dom}
+    stack = node.parents[:]
+    while stack:
+        n = stack.pop()
+        if n in seen:
+            continue
+        seen.add(n)
+        for instr_ref in n.block.instruction_refs:
+            if instr_ref.instruction.function_target is not None:
+                return True
+        stack.extend(n.parents)
+    return False
 
 
 def find_clobbers_until_dominator(
@@ -3747,6 +3874,23 @@ class NodeState:
                 return True
         return False
 
+    def _find_dominator_subroutine_arg(self, offset: int) -> Optional[Expression]:
+        if self.has_function_call:
+            return None
+        cur: Node = self.node
+        while cur.immediate_dominator is not None:
+            dom = cur.immediate_dominator
+            if _has_call_until_dominator(cur, dom):
+                return None
+            if dom.block.block_info is not None:
+                dom_info = get_block_info(dom)
+                if offset in dom_info.final_subroutine_args:
+                    return dom_info.final_subroutine_args[offset]
+                if dom_info.has_function_call:
+                    return None
+            cur = dom
+        return None
+
     def make_function_call(
         self, fn_target: Expression, outputs: List[Location]
     ) -> None:
@@ -3814,7 +3958,12 @@ class NodeState:
                 if offset in self.subroutine_args:
                     expr = self.subroutine_args.pop(offset)
                 else:
-                    expr = ErrorExpr(f"Unable to find stack arg {offset:#x} in block")
+                    dom_arg = self._find_dominator_subroutine_arg(offset)
+                    if dom_arg is not None:
+                        dom_arg.use()
+                        expr = dom_arg
+                    else:
+                        expr = ErrorExpr(f"Unable to find stack arg {offset:#x} in block")
             func_args.append(
                 CommentExpr.wrap(as_type(expr, slot.type, True), prefix=slot.comment)
             )
@@ -3922,6 +4071,7 @@ def translate_node_body(state: NodeState) -> BlockInfo:
         branch_condition=state.branch_condition,
         final_register_states=state.regs,
         has_function_call=state.has_function_call,
+        final_subroutine_args=dict(state.subroutine_args),
     )
 
 
@@ -4830,6 +4980,45 @@ def translate_to_ast(
         return_type.unify(Type.void())
 
     assign_naive_phis(used_naive_phis, stack_info)
+
+    # Promote GCC MIPS u8/u16 parameters whose only entry-value uses are prologue andi 0xFF/0xFFFF masks.
+    if (
+        not fn_sig.params_known
+        and arch.arch == Target.ArchEnum.MIPS
+        and options.target.compiler == Target.CompilerEnum.GCC
+    ):
+        entry_refs = set(flow_graph.entry_node().block.instruction_refs)
+        for arg in stack_info.arguments:
+            reg = arg.loc.reg
+            if reg is None or reg.register_name not in ("a0", "a1", "a2", "a3"):
+                continue
+            uses = flow_graph.instr_uses[PrologueRef(reg)].get(reg)
+            if not uses:
+                continue
+            masks: Set[int] = set()
+            in_entry = False
+            all_mask_uses = True
+            for u in uses:
+                if not isinstance(u, InstrRef):
+                    all_mask_uses = False
+                    break
+                if u in entry_refs:
+                    in_entry = True
+                ins = u.instruction
+                if (
+                    ins.mnemonic == "andi"
+                    and len(ins.args) == 3
+                    and ins.args[1] == reg
+                    and isinstance(ins.args[2], AsmLiteral)
+                    and ins.args[2].value in (0xFF, 0xFFFF)
+                ):
+                    masks.add(ins.args[2].value)
+                else:
+                    all_mask_uses = False
+                    break
+            if all_mask_uses and in_entry and len(masks) == 1:
+                mask_v = next(iter(masks))
+                arg.type.unify(Type.u8() if mask_v == 0xFF else Type.u16())
 
     # Guess parameters
     if not fn_sig.params_known:

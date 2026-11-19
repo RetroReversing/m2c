@@ -713,6 +713,197 @@ class GccFtuSinglePattern(AsmPattern):
         return Replacement(repl, len(m.body) + consume_delta)
 
 
+class GccFtuDoublePattern(AsmPattern):
+    """Collapse GCC 2.95 inline/loop-hoisted `(u32)(f64)x` (2147483648.0 + bc1t/bc1tl + 0x80000000)."""
+
+    pat_bc1t_hoist_mid = make_pattern(
+        "lui $at, %hi(_)",
+        "ldc1 $t, %lo(_)($at)",
+        "*",
+        "c.le.d $t, $x",
+        "nop?",
+        "bc1t .A",
+        "*",
+        "trunc.w.d $f, $x",
+        "mfc1 $o, $f",
+        "j .B",
+        "*",
+        ".A:",
+        "sub.d $x, $x, $t",
+        "trunc.w.d $f, $x",
+        "mfc1 $o, $f",
+        "or $o, $o, $v",
+        "*",
+        ".B:",
+    )
+    pat_bc1t_hoist = make_pattern(
+        "lui $at, %hi(_)",
+        "ldc1 $t, %lo(_)($at)",
+        "c.le.d $t, $x",
+        "nop?",
+        "bc1t .A",
+        "*",
+        "trunc.w.d $f, $x",
+        "mfc1 $o, $f",
+        "j .B",
+        "*",
+        ".A:",
+        "sub.d $x, $x, $t",
+        "trunc.w.d $f, $x",
+        "mfc1 $o, $f",
+        "or $o, $o, $v",
+        "*",
+        ".B:",
+    )
+    pat_bc1tl_inline = make_pattern(
+        "lui $at, %hi(_)",
+        "ldc1 $t, %lo(_)($at)",
+        "c.le.d $t, $x",
+        "nop?",
+        "bc1tl .A",
+        "sub.d $x, $x, $t",
+        "trunc.w.d $f, $x",
+        "mfc1 $o, $f",
+        "b .B",
+        "nop",
+        ".A:",
+        "trunc.w.d $f, $x",
+        "mfc1 $o, $f",
+        "li $v, 0x80000000",
+        "or $o, $o, $v",
+        ".B:",
+    )
+    pat_bc1t_inline = make_pattern(
+        "lui $at, %hi(_)",
+        "ldc1 $t, %lo(_)($at)",
+        "c.le.d $t, $x",
+        "nop?",
+        "bc1t .A",
+        "nop",
+        "trunc.w.d $f, $x",
+        "mfc1 $o, $f",
+        "j .B",
+        "nop",
+        ".A:",
+        "sub.d $x, $x, $t",
+        "trunc.w.d $f, $x",
+        "mfc1 $o, $f",
+        "li $v, 0x80000000",
+        "or $o, $o, $v",
+        ".B:",
+    )
+
+    @staticmethod
+    def _is_hoisted_signbit(matcher: AsmMatcher, v_reg: Register) -> bool:
+        saw_init = False
+        is_callee_saved = v_reg.register_name in ("s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "fp")
+        for idx, part in enumerate(matcher.input):
+            if not isinstance(part, Instruction):
+                continue
+            if idx < matcher.index:
+                if (
+                    part.mnemonic == "li"
+                    and len(part.args) == 2
+                    and part.args[0] == v_reg
+                    and isinstance(part.args[1], AsmLiteral)
+                    and (part.args[1].value & 0xFFFFFFFF) == 0x80000000
+                ):
+                    if saw_init:
+                        return False
+                    saw_init = True
+                    continue
+            if v_reg in part.outputs or v_reg in part.clobbers:
+                if saw_init and part.function_target is not None and is_callee_saved:
+                    continue
+                return False
+        return saw_init
+
+    def match(self, matcher: AsmMatcher) -> Optional[Replacement]:
+        mid_ins: Optional[Instruction] = None
+        ds_bc: Optional[Instruction] = None
+        tail_ins: Optional[Instruction] = None
+        is_hoisted = False
+        consume_delta = -1
+
+        m = matcher.try_match(self.pat_bc1t_hoist_mid)
+        if m is not None:
+            mid_c, ds_c, tail1, tail2 = m.wildcard_items
+            if (
+                isinstance(mid_c, Instruction)
+                and not mid_c.has_delay_slot
+                and mid_c.jump_target is None
+                and mid_c.function_target is None
+                and isinstance(ds_c, Instruction)
+                and not ds_c.has_delay_slot
+                and ds_c.jump_target is None
+                and isinstance(tail1, Instruction)
+                and isinstance(tail2, Instruction)
+                and not tail1.has_delay_slot
+                and str(tail1) == str(tail2)
+            ):
+                mid_ins = mid_c
+                ds_bc = None if ds_c.mnemonic == "nop" else ds_c
+                tail_ins = tail1
+                is_hoisted = True
+            else:
+                m = None
+
+        if m is None:
+            m = matcher.try_match(self.pat_bc1t_hoist)
+            if m is not None:
+                ds_c, tail1, tail2 = m.wildcard_items
+                if (
+                    isinstance(ds_c, Instruction)
+                    and not ds_c.has_delay_slot
+                    and ds_c.jump_target is None
+                    and isinstance(tail1, Instruction)
+                    and isinstance(tail2, Instruction)
+                    and not tail1.has_delay_slot
+                    and str(tail1) == str(tail2)
+                ):
+                    ds_bc = None if ds_c.mnemonic == "nop" else ds_c
+                    tail_ins = tail1
+                    is_hoisted = True
+                else:
+                    m = None
+
+        if m is None:
+            m = matcher.try_match(self.pat_bc1tl_inline) or matcher.try_match(self.pat_bc1t_inline)
+
+        if m is None:
+            return None
+
+        hi_i, lo_i = m.body[0], m.body[1]
+        if not isinstance(hi_i, Instruction) or not isinstance(lo_i, Instruction):
+            return None
+        if _extract_hi_rodata_bytes(hi_i, lo_i, m.asm_data, 8) != b"\x41\xe0\x00\x00\x00\x00\x00\x00":
+            return None
+
+        t_reg = m.regs["t"]
+        x_reg = m.regs["x"]
+        o_reg = m.regs["o"]
+        v_reg = m.regs["v"]
+        if x_reg == t_reg or o_reg == v_reg:
+            return None
+        if mid_ins is not None:
+            t_pair = {t_reg, other_f64_reg(t_reg)}
+            x_pair = {x_reg, other_f64_reg(x_reg)}
+            if any(r in t_pair or r in x_pair for r in mid_ins.outputs + mid_ins.clobbers):
+                return None
+        if is_hoisted and not self._is_hoisted_signbit(matcher, v_reg):
+            return None
+
+        repl: List[Union[AsmInstruction, Instruction]] = []
+        if mid_ins is not None:
+            repl.append(mid_ins)
+        if ds_bc is not None:
+            repl.append(ds_bc)
+        repl.append(AsmInstruction("cvt.u.d.fictive", [o_reg, x_reg]))
+        if tail_ins is not None:
+            repl.append(tail_ins)
+        return Replacement(repl, len(m.body) + consume_delta)
+
+
 class Mips1DoubleLoadStorePattern(AsmPattern):
     lwc_pattern = make_pattern("lwc1", "lwc1")
     swc_pattern = make_pattern("swc1", "swc1")
@@ -1647,6 +1838,7 @@ class MipsArch(Arch):
         FtuPattern(),
         GccUtfDoublePattern(),
         GccFtuSinglePattern(),
+        GccFtuDoublePattern(),
         Mips1DoubleLoadStorePattern(),
         GccSqrtPatternJal(),
         GccSqrtPatternJalr(),
@@ -1812,11 +2004,11 @@ class MipsArch(Arch):
         ),
         "mult": lambda a, _: (
             fold_divmod(BinaryOp.int(a.reg(1), "MULT_HI", a.reg(2))),
-            BinaryOp.int(a.reg(1), "*", a.reg(2)),
+            fold_divmod(BinaryOp.int(a.reg(1), "*", a.reg(2))),
         ),
         "multu": lambda a, _: (
             fold_divmod(BinaryOp.int(a.reg(1), "MULTU_HI", a.reg(2))),
-            BinaryOp.int(a.reg(1), "*", a.reg(2)),
+            fold_divmod(BinaryOp.int(a.reg(1), "*", a.reg(2))),
         ),
         "dmult": lambda a, _: (
             BinaryOp.int64(a.reg(1), "DMULT_HI", a.reg(2)),

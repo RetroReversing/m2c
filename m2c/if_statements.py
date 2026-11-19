@@ -1,6 +1,7 @@
 from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass, field, replace
+import struct
 from typing import (
     Callable,
     DefaultDict,
@@ -24,22 +25,32 @@ from .flow_graph import (
 )
 from .options import Options, Target
 from .translate import (
+    AddressOf,
     BinaryOp,
     BlockInfo,
+    Cast,
     CommaConditionExpr,
     Condition,
+    EvalOnceExpr,
+    EvalOnceStmt,
     Expression,
     Formatter,
     FunctionInfo,
     GlobalSymbol,
     Literal,
+    SetNaivePhiStmt,
     Statement as TrStatement,
+    StoreStmt,
+    StructAccess,
     SwitchControl,
+    UnaryOp,
     early_unwrap,
     early_unwrap_ints,
+    fold_bool_bitwise,
     format_expr,
     get_block_info,
     is_trivial_expression,
+    late_unwrap,
     simplify_condition,
 )
 from .types import Type
@@ -58,6 +69,7 @@ class Context:
     goto_nodes: Set[Node] = field(default_factory=set)
     emitted_nodes: Set[Node] = field(default_factory=set)
     has_warned: bool = False
+    loop_stack: List[Tuple[Optional[Node], Optional[Node]]] = field(default_factory=list)
 
     def add_switch(self, node: Node) -> SwitchIndex:
         self.switch_nodes[node] = 0
@@ -76,6 +88,8 @@ class IfElseStatement:
     def format(self, fmt: Formatter) -> str:
         space = fmt.indent("")
         condition = simplify_condition(self.condition)
+        if fmt.fold_gcc_bool_bitwise:
+            condition = simplify_condition(fold_bool_bitwise(condition))
         cond_str = format_expr(condition, fmt)
         after_ifelse = f"\n{space}" if fmt.coding_style.newline_after_if else " "
         before_else = f"\n{space}" if fmt.coding_style.newline_before_else else " "
@@ -226,7 +240,10 @@ class DoWhileLoop:
     def format(self, fmt: Formatter) -> str:
         space = fmt.indent("")
         after_do = f"\n{space}" if fmt.coding_style.newline_after_if else " "
-        cond = format_expr(simplify_condition(self.condition), fmt)
+        condition = simplify_condition(self.condition)
+        if fmt.fold_gcc_bool_bitwise:
+            condition = simplify_condition(fold_bool_bitwise(condition))
+        cond = format_expr(condition, fmt)
         with fmt.indented():
             return "\n".join(
                 [
@@ -480,6 +497,18 @@ def emit_node(context: Context, node: Node, body: Body) -> bool:
 
 def emit_goto(context: Context, target: Node, body: Body) -> None:
     assert not isinstance(target, TerminalNode), "cannot goto a TerminalNode"
+    if (
+        context.fmt.valid_syntax
+        and context.options.target.compiler == Target.CompilerEnum.GCC
+        and context.loop_stack
+    ):
+        cont_tgt, brk_tgt = context.loop_stack[-1]
+        if brk_tgt is not None and target == brk_tgt:
+            body.add_statement(SimpleStatement("break;", is_jump=True))
+            return
+        if cont_tgt is not None and target == cont_tgt:
+            body.add_statement(SimpleStatement("continue;", is_jump=True))
+            return
     if context.fmt.valid_syntax:
         ret_node = _resolve_trivial_return_node(target)
         if ret_node is not None:
@@ -1152,22 +1181,26 @@ def build_switch_statement(
     next_sorted_cases: List[Optional[Node]] = []
     next_sorted_cases.extend(sorted_cases[1:])
     next_sorted_cases.append(None)
-    for case, next_case in zip(sorted_cases, next_sorted_cases):
-        if case in context.emitted_nodes or case is end:
-            pass
-        elif (
-            next_case is not None
-            and next_case not in context.emitted_nodes
-            and next_case is not end
-            and next_case in case.postdominators
-        ):
-            switch_body.extend(build_flowgraph_between(context, case, next_case))
-            if not switch_body.ends_in_jump():
-                switch_body.add_comment("fallthrough")
-        else:
-            switch_body.extend(build_flowgraph_between(context, case, end))
-            if not switch_body.ends_in_jump():
-                switch_body.add_statement(SimpleStatement("break;", is_jump=True))
+    context.loop_stack.append((None, None))
+    try:
+        for case, next_case in zip(sorted_cases, next_sorted_cases):
+            if case in context.emitted_nodes or case is end:
+                pass
+            elif (
+                next_case is not None
+                and next_case not in context.emitted_nodes
+                and next_case is not end
+                and next_case in case.postdominators
+            ):
+                switch_body.extend(build_flowgraph_between(context, case, next_case))
+                if not switch_body.ends_in_jump():
+                    switch_body.add_comment("fallthrough")
+            else:
+                switch_body.extend(build_flowgraph_between(context, case, end))
+                if not switch_body.ends_in_jump():
+                    switch_body.add_statement(SimpleStatement("break;", is_jump=True))
+    finally:
+        context.loop_stack.pop()
     return SwitchStatement(jump, switch_body, switch_index)
 
 
@@ -1230,14 +1263,20 @@ def _is_early_return_subgraph(
 
 
 def _always_reaches_or_early_returns(
-    node: Node, target: Node, loop_nodes: Set[Node], terminal: Node
+    node: Node,
+    target: Node,
+    loop_nodes: Set[Node],
+    terminal: Node,
+    brk_tgt: Optional[Node] = None,
 ) -> bool:
-    """Return True if every path from `node` reaches `target` or exits via an early-return DAG."""
+    """Return True if every path from `node` reaches `target` or exits via an early-return DAG or loop break."""
     if node == target:
+        return True
+    if brk_tgt is not None and node == brk_tgt:
         return True
     if node == terminal:
         return False
-    stop = loop_nodes | {target}
+    stop = loop_nodes | {target} | ({brk_tgt} if brk_tgt is not None else set())
     visited: Set[Node] = {node}
     stack: List[Node] = [node]
     reached_target = False
@@ -1245,6 +1284,9 @@ def _always_reaches_or_early_returns(
         cur = stack.pop()
         for ch in cur.children():
             if ch == target:
+                reached_target = True
+                continue
+            if brk_tgt is not None and ch == brk_tgt:
                 reached_target = True
                 continue
             if ch in loop_nodes and ch not in visited and ch != node:
@@ -1297,6 +1339,12 @@ def detect_loop(
                             continue
                         if u is back_node and v is cand_exit:
                             continue
+                        if (
+                            context.fmt.valid_syntax
+                            and context.options.target.compiler == Target.CompilerEnum.GCC
+                            and v is cand_exit
+                        ):
+                            continue
                         if not _is_early_return_subgraph(v, stop_ex, terminal):
                             all_exits_ok = False
                             break
@@ -1328,6 +1376,8 @@ def detect_loop(
     if not condition or new_end is None:
         return None
 
+    is_empty_latch = not get_block_info(new_end).statements_to_write()
+    cont_tgt: Optional[Node] = new_end if is_empty_latch else None
     if used_early_ret_fallback:
         saved_is_void = context.is_void
         saved_switches = dict(context.switch_nodes)
@@ -1335,6 +1385,7 @@ def detect_loop(
         saved_gotos = set(context.goto_nodes)
         saved_emitted = set(context.emitted_nodes)
         saved_warned = context.has_warned
+        context.loop_stack.append((cont_tgt, exit_target))
         try:
             loop_body = build_flowgraph_between(
                 context,
@@ -1351,14 +1402,20 @@ def detect_loop(
             context.emitted_nodes = saved_emitted
             context.has_warned = saved_warned
             return None
+        finally:
+            context.loop_stack.pop()
     else:
-        loop_body = build_flowgraph_between(
-            context,
-            start,
-            new_end,
-            skip_loop_detection=True,
-        )
-        emit_node(context, new_end, loop_body)
+        context.loop_stack.append((cont_tgt, exit_target))
+        try:
+            loop_body = build_flowgraph_between(
+                context,
+                start,
+                new_end,
+                skip_loop_detection=True,
+            )
+            emit_node(context, new_end, loop_body)
+        finally:
+            context.loop_stack.pop()
 
     return DoWhileLoop(loop_body, condition), exit_target
 
@@ -1441,12 +1498,47 @@ def build_flowgraph_between(
 
         terminal = context.flow_graph.terminal_node()
         loop_nodes_ctx = start.loop.nodes if start.loop else set()
+        brk_tgt: Optional[Node] = (
+            context.loop_stack[-1][1]
+            if (
+                context.fmt.valid_syntax
+                and context.options.target.compiler == Target.CompilerEnum.GCC
+                and context.loop_stack
+            )
+            else None
+        )
+        if (
+            brk_tgt is not None
+            and isinstance(curr_start, ConditionalNode)
+            and end != terminal
+            and end not in curr_start.postdominators
+        ):
+            c_edge = curr_start.conditional_edge
+            f_edge = curr_start.fallthrough_edge
+            if c_edge == brk_tgt and f_edge in loop_nodes_ctx:
+                binfo = get_block_info(curr_start)
+                assert binfo.branch_condition is not None
+                brk_body = Body(print_node_comment=context.options.debug)
+                brk_body.add_statement(SimpleStatement("break;", is_jump=True))
+                body.add_if_else(IfElseStatement(binfo.branch_condition, brk_body, None))
+                curr_start = f_edge
+                continue
+            if f_edge == brk_tgt and c_edge in loop_nodes_ctx:
+                binfo = get_block_info(curr_start)
+                assert binfo.branch_condition is not None
+                brk_body = Body(print_node_comment=context.options.debug)
+                brk_body.add_statement(SimpleStatement("break;", is_jump=True))
+                body.add_if_else(IfElseStatement(binfo.branch_condition.negated(), brk_body, None))
+                curr_start = c_edge
+                continue
+
         if (
             isinstance(curr_start, ConditionalNode)
             and end != terminal
             and end not in curr_start.postdominators
             and (
                 curr_end == terminal
+                or (brk_tgt is not None and curr_end == brk_tgt)
                 or _is_early_return_subgraph(curr_end, {end} | loop_nodes_ctx, terminal)
             )
         ):
@@ -1454,7 +1546,7 @@ def build_flowgraph_between(
             f_edge = curr_start.fallthrough_edge
             if _is_early_return_subgraph(c_edge, {end, f_edge} | loop_nodes_ctx, terminal) and (
                 end in f_edge.postdominators
-                or (loop_nodes_ctx and _always_reaches_or_early_returns(f_edge, end, loop_nodes_ctx, terminal))
+                or (loop_nodes_ctx and _always_reaches_or_early_returns(f_edge, end, loop_nodes_ctx, terminal, brk_tgt))
             ):
                 binfo = get_block_info(curr_start)
                 assert binfo.branch_condition is not None
@@ -1464,7 +1556,7 @@ def build_flowgraph_between(
                 continue
             if _is_early_return_subgraph(f_edge, {end, c_edge} | loop_nodes_ctx, terminal) and (
                 end in c_edge.postdominators
-                or (loop_nodes_ctx and _always_reaches_or_early_returns(c_edge, end, loop_nodes_ctx, terminal))
+                or (loop_nodes_ctx and _always_reaches_or_early_returns(c_edge, end, loop_nodes_ctx, terminal, brk_tgt))
             ):
                 binfo = get_block_info(curr_start)
                 assert binfo.branch_condition is not None
@@ -1479,9 +1571,9 @@ def build_flowgraph_between(
                 and (
                     end == f_edge
                     or end in f_edge.postdominators
-                    or _always_reaches_or_early_returns(f_edge, end, loop_nodes_ctx, terminal)
+                    or _always_reaches_or_early_returns(f_edge, end, loop_nodes_ctx, terminal, brk_tgt)
                 )
-                and _always_reaches_or_early_returns(c_edge, f_edge, loop_nodes_ctx, terminal)
+                and _always_reaches_or_early_returns(c_edge, f_edge, loop_nodes_ctx, terminal, brk_tgt)
             ):
                 binfo = get_block_info(curr_start)
                 assert binfo.branch_condition is not None
@@ -1496,9 +1588,9 @@ def build_flowgraph_between(
                 and (
                     end == c_edge
                     or end in c_edge.postdominators
-                    or _always_reaches_or_early_returns(c_edge, end, loop_nodes_ctx, terminal)
+                    or _always_reaches_or_early_returns(c_edge, end, loop_nodes_ctx, terminal, brk_tgt)
                 )
-                and _always_reaches_or_early_returns(f_edge, c_edge, loop_nodes_ctx, terminal)
+                and _always_reaches_or_early_returns(f_edge, c_edge, loop_nodes_ctx, terminal, brk_tgt)
             ):
                 binfo = get_block_info(curr_start)
                 assert binfo.branch_condition is not None
@@ -1510,8 +1602,8 @@ def build_flowgraph_between(
                 loop_nodes_ctx
                 and c_edge != end
                 and f_edge != end
-                and _always_reaches_or_early_returns(c_edge, end, loop_nodes_ctx, terminal)
-                and _always_reaches_or_early_returns(f_edge, end, loop_nodes_ctx, terminal)
+                and _always_reaches_or_early_returns(c_edge, end, loop_nodes_ctx, terminal, brk_tgt)
+                and _always_reaches_or_early_returns(f_edge, end, loop_nodes_ctx, terminal, brk_tgt)
             ):
                 binfo = get_block_info(curr_start)
                 assert binfo.branch_condition is not None
@@ -1641,6 +1733,259 @@ def build_naive(context: Context, nodes: List[Node]) -> Body:
     return body
 
 
+def _literal_f_val(expr: Expression) -> Optional[float]:
+    e = early_unwrap(expr)
+    if isinstance(e, Literal):
+        val = e.value
+        if val in (0x4F000000, 0x41E0000000000000):
+            return 2147483648.0
+        if val in (0x4F800000, 0x41F0000000000000):
+            return 4294967296.0
+        if e.type.is_float():
+            bits_sz = e.type.get_size_bits()
+            if bits_sz == 64:
+                f = struct.unpack(">d", struct.pack(">Q", val & 0xFFFFFFFFFFFFFFFF))[0]
+            else:
+                f = struct.unpack(">f", struct.pack(">I", val & 0xFFFFFFFF))[0]
+            if f in (2147483648.0, 4294967296.0):
+                return float(f)
+        return None
+    gsym: Optional[GlobalSymbol] = None
+    off = 0
+    if isinstance(e, GlobalSymbol):
+        gsym = e
+    elif isinstance(e, StructAccess):
+        sv = early_unwrap(e.struct_var)
+        if isinstance(sv, AddressOf) and isinstance(sv.expr, GlobalSymbol):
+            gsym = sv.expr
+            off = e.offset
+    if gsym is not None and gsym.asm_data_entry is not None:
+        raw = b"".join(x for x in gsym.asm_data_entry.data if isinstance(x, bytes))
+        if off + 4 <= len(raw):
+            w32 = int.from_bytes(raw[off : off + 4], "big")
+            if w32 == 0x4F000000:
+                return 2147483648.0
+            if w32 == 0x4F800000:
+                return 4294967296.0
+        if off + 8 <= len(raw):
+            w64 = int.from_bytes(raw[off : off + 8], "big")
+            if w64 == 0x41E0000000000000:
+                return 2147483648.0
+            if w64 == 0x41F0000000000000:
+                return 4294967296.0
+    return None
+
+
+def _extract_single_assign(
+    b: Body, context: Context
+) -> Optional[Tuple[str, object, Expression, SimpleStatement]]:
+    for st in b.statements:
+        if isinstance(st, LabelStatement) and (
+            st.node in context.goto_nodes or st.node in context.case_nodes
+        ):
+            return None
+    wr = [st for st in b.statements if st.should_write()]
+    if len(wr) != 1 or not isinstance(wr[0], SimpleStatement):
+        return None
+    ct = wr[0].contents
+    if isinstance(ct, StoreStmt):
+        return ("store", ct.dest, ct.source, wr[0])
+    if isinstance(ct, SetNaivePhiStmt):
+        return ("phi", ct.phi, ct.expr, wr[0])
+    if isinstance(ct, EvalOnceStmt):
+        e = ct.expr
+        if not (e.emit_exactly_once and not e.is_used) and e.var.is_emitted:
+            return ("eval", e.var, e.wrapped_expr, wr[0])
+    return None
+
+
+def _same_assign_dest(k1: str, d1: object, k2: str, d2: object) -> bool:
+    if k1 != k2:
+        return False
+    if d1 == d2:
+        return True
+    if k1 == "store" and isinstance(d1, StructAccess) and isinstance(d2, StructAccess):
+        return (
+            d1.offset == d2.offset
+            and d1.target_size == d2.target_size
+            and early_unwrap(d1.struct_var) == early_unwrap(d2.struct_var)
+        )
+    return False
+
+
+def _strip_trunc_int_cast(expr: Expression) -> Tuple[Expression, Optional[Type]]:
+    u = late_unwrap(expr)
+    if isinstance(u, Cast) and u.type.is_int() and u.type.get_size_bits() in (8, 16):
+        return (u.expr, u.type)
+    return (expr, None)
+
+
+def _match_ftu_cond(cond: Condition) -> Optional[Tuple[Expression, bool]]:
+    c = simplify_condition(cond)
+    flip = False
+    while isinstance(c, UnaryOp) and c.op == "!":
+        flip = not flip
+        c = simplify_condition(c.expr)
+    if not isinstance(c, BinaryOp):
+        return None
+    lv, rv = _literal_f_val(c.left), _literal_f_val(c.right)
+    if c.op == ">=" and rv == 2147483648.0:
+        return (c.left, not flip)
+    if c.op == "<" and rv == 2147483648.0:
+        return (c.left, flip)
+    if c.op == "<=" and lv == 2147483648.0:
+        return (c.right, not flip)
+    if c.op == ">" and lv == 2147483648.0:
+        return (c.right, flip)
+    return None
+
+
+def _match_utf_cond(cond: Condition) -> Optional[Tuple[Expression, bool]]:
+    c = simplify_condition(cond)
+    flip = False
+    while isinstance(c, UnaryOp) and c.op == "!":
+        flip = not flip
+        c = simplify_condition(c.expr)
+    if not isinstance(c, BinaryOp):
+        return None
+    if c.op == "<" and early_unwrap_ints(c.right) == Literal(0):
+        return (c.left, not flip)
+    if c.op == ">=" and early_unwrap_ints(c.right) == Literal(0):
+        return (c.left, flip)
+    if c.op == ">" and early_unwrap_ints(c.left) == Literal(0):
+        return (c.right, not flip)
+    if c.op == "<=" and early_unwrap_ints(c.left) == Literal(0):
+        return (c.right, flip)
+    return None
+
+
+def _collapse_ftu_pair(
+    x_cond: Expression, hi_rhs: Expression, lo_rhs: Expression
+) -> Optional[Expression]:
+    hi_inner, hi_ot = _strip_trunc_int_cast(hi_rhs)
+    lo_inner, lo_ot = _strip_trunc_int_cast(lo_rhs)
+    if (hi_ot is None) != (lo_ot is None):
+        return None
+    if lo_ot is not None and hi_ot is not None:
+        if (
+            lo_ot.get_size_bits() != hi_ot.get_size_bits()
+            or lo_ot.is_unsigned() != hi_ot.is_unsigned()
+        ):
+            return None
+
+    lo_u = early_unwrap(lo_inner)
+    if not (isinstance(lo_u, Cast) and not lo_u.reinterpret and lo_u.type.is_int()):
+        return None
+    if early_unwrap_ints(lo_u.expr) != early_unwrap_ints(x_cond):
+        return None
+
+    hi_u = early_unwrap(hi_inner)
+    if not (isinstance(hi_u, BinaryOp) and hi_u.op == "|"):
+        return None
+    h_l, h_r = early_unwrap(hi_u.left), early_unwrap(hi_u.right)
+    if isinstance(h_l, Literal) and (h_l.value & 0xFFFFFFFF) == 0x80000000:
+        sub_cast = h_r
+    elif isinstance(h_r, Literal) and (h_r.value & 0xFFFFFFFF) == 0x80000000:
+        sub_cast = h_l
+    else:
+        return None
+    if not (isinstance(sub_cast, Cast) and not sub_cast.reinterpret and sub_cast.type.is_int()):
+        return None
+    sub_e = early_unwrap(sub_cast.expr)
+    if not (isinstance(sub_e, BinaryOp) and sub_e.op == "-"):
+        return None
+    if (
+        early_unwrap_ints(sub_e.left) != early_unwrap_ints(x_cond)
+        or _literal_f_val(sub_e.right) != 2147483648.0
+    ):
+        return None
+
+    x_keep = late_unwrap(lo_u.expr)
+    out_expr: Expression = Cast(expr=x_keep, type=Type.u32(), reinterpret=False, silent=False)
+    if lo_ot is not None:
+        out_expr = Cast(expr=out_expr, type=lo_ot, reinterpret=True, silent=False)
+    return out_expr
+
+
+def _collapse_utf_pair(
+    x_cond: Expression, lt_rhs: Expression, ge_rhs: Expression
+) -> Optional[Expression]:
+    ge_u = early_unwrap(ge_rhs)
+    if not (isinstance(ge_u, Cast) and not ge_u.reinterpret and ge_u.type.is_float()):
+        return None
+    if early_unwrap_ints(ge_u.expr) != early_unwrap_ints(x_cond):
+        return None
+
+    lt_u = early_unwrap(lt_rhs)
+    if not (isinstance(lt_u, BinaryOp) and lt_u.op == "+"):
+        return None
+    if _literal_f_val(lt_u.left) == 4294967296.0:
+        lt_cast = early_unwrap(lt_u.right)
+    elif _literal_f_val(lt_u.right) == 4294967296.0:
+        lt_cast = early_unwrap(lt_u.left)
+    else:
+        return None
+    if not (isinstance(lt_cast, Cast) and not lt_cast.reinterpret and lt_cast.type.is_float()):
+        return None
+    if early_unwrap_ints(lt_cast.expr) != early_unwrap_ints(x_cond):
+        return None
+
+    x_keep = late_unwrap(ge_u.expr)
+    return Cast(
+        expr=Cast(expr=x_keep, type=Type.u32(), reinterpret=True, silent=False),
+        type=ge_u.type,
+        reinterpret=False,
+        silent=False,
+    )
+
+
+def _collapse_gcc_ftu_utf_ifs(body: Body, context: Context) -> None:
+    new_stmts: List[Statement] = []
+    for st in body.statements:
+        if isinstance(st, IfElseStatement):
+            _collapse_gcc_ftu_utf_ifs(st.if_body, context)
+            if st.else_body is not None:
+                _collapse_gcc_ftu_utf_ifs(st.else_body, context)
+                a1 = _extract_single_assign(st.if_body, context)
+                a2 = _extract_single_assign(st.else_body, context)
+                if a1 is not None and a2 is not None and _same_assign_dest(a1[0], a1[1], a2[0], a2[1]):
+                    kind, dest, src1, _ = a1
+                    src2 = a2[2]
+                    collapsed: Optional[Expression] = None
+                    ftu_c = _match_ftu_cond(st.condition)
+                    if ftu_c is not None:
+                        x_cond, true_is_hi = ftu_c
+                        hi_src, lo_src = (src1, src2) if true_is_hi else (src2, src1)
+                        collapsed = _collapse_ftu_pair(x_cond, hi_src, lo_src)
+                    else:
+                        utf_c = _match_utf_cond(st.condition)
+                        if utf_c is not None:
+                            x_cond, true_is_lt = utf_c
+                            lt_src, ge_src = (src1, src2) if true_is_lt else (src2, src1)
+                            collapsed = _collapse_utf_pair(x_cond, lt_src, ge_src)
+                    if collapsed is not None:
+                        if kind == "store":
+                            new_tr: TrStatement = StoreStmt(source=collapsed, dest=dest)  # type: ignore[arg-type]
+                        elif kind == "phi":
+                            new_tr = SetNaivePhiStmt(phi=dest, expr=collapsed)  # type: ignore[arg-type]
+                        else:
+                            orig_ct = a1[3].contents
+                            assert isinstance(orig_ct, EvalOnceStmt)
+                            new_tr = EvalOnceStmt(
+                                replace(
+                                    orig_ct.expr,
+                                    wrapped_expr=collapsed,
+                                    type=collapsed.type,
+                                )
+                            )
+                        new_stmts.append(SimpleStatement(new_tr))
+                        continue
+        elif isinstance(st, (DoWhileLoop, SwitchStatement)):
+            _collapse_gcc_ftu_utf_ifs(st.body, context)
+        new_stmts.append(st)
+    body.statements = new_stmts
+
+
 def build_body(context: Context, options: Options) -> Body:
     start_node: Node = context.flow_graph.entry_node()
     terminal_node: Node = context.flow_graph.terminal_node()
@@ -1650,6 +1995,8 @@ def build_body(context: Context, options: Options) -> Body:
     if options.ifs and is_reducible:
         body = build_flowgraph_between(context, start_node, terminal_node)
         body.elide_empty_returns()
+        if options.valid_syntax and options.target.compiler == Target.CompilerEnum.GCC:
+            _collapse_gcc_ftu_utf_ifs(body, context)
     else:
         body = Body(print_node_comment=context.options.debug)
         if options.ifs and not is_reducible:

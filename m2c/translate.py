@@ -2931,6 +2931,36 @@ def simplify_condition(expr: Expression) -> Expression:
     return expr
 
 
+def _is_pure_bool_cmp(expr: Expression) -> bool:
+    if isinstance(expr, EvalOnceExpr) and not expr.uses_var():
+        return _is_pure_bool_cmp(expr.wrapped_expr)
+    if isinstance(expr, UnaryOp) and expr.op == "!":
+        return _is_pure_bool_cmp(expr.expr)
+    if isinstance(expr, BinaryOp):
+        if expr.is_comparison() or expr.op in ("&&", "||"):
+            return True
+        if expr.op in ("&", "|"):
+            return _is_pure_bool_cmp(expr.left) and _is_pure_bool_cmp(expr.right)
+    return False
+
+
+def fold_bool_bitwise(expr: Expression) -> Expression:
+    """Fold GCC branchless `(cmp1) & (cmp2)` / `(cmp1) | (cmp2)` into `&&` / `||` in conditions."""
+    if isinstance(expr, EvalOnceExpr) and not expr.uses_var():
+        return fold_bool_bitwise(expr.wrapped_expr)
+    if isinstance(expr, UnaryOp):
+        inner = fold_bool_bitwise(expr.expr)
+        return UnaryOp(expr=inner, op=expr.op, type=expr.type)
+    if isinstance(expr, BinaryOp):
+        left = fold_bool_bitwise(expr.left)
+        right = fold_bool_bitwise(expr.right)
+        if expr.op in ("&", "|") and _is_pure_bool_cmp(left) and _is_pure_bool_cmp(right):
+            new_op = "&&" if expr.op == "&" else "||"
+            return BinaryOp(left=left, op=new_op, right=right, type=Type.boolean())
+        return BinaryOp(left=left, op=expr.op, right=right, type=expr.type)
+    return expr
+
+
 def balanced_parentheses(string: str) -> bool:
     """
     Check if parentheses in a string are balanced, ignoring any non-parenthesis
@@ -3874,6 +3904,27 @@ class NodeState:
                 return True
         return False
 
+    def _lookup_arg_at_node(self, node: Node, offset: int) -> Optional[Expression]:
+        if node.block.block_info is not None:
+            info = get_block_info(node)
+            if offset in info.final_subroutine_args:
+                return info.final_subroutine_args[offset]
+            if info.has_function_call:
+                return None
+        cur: Node = node
+        while cur.immediate_dominator is not None:
+            dom = cur.immediate_dominator
+            if _has_call_until_dominator(cur, dom):
+                return None
+            if dom.block.block_info is not None:
+                dom_info = get_block_info(dom)
+                if offset in dom_info.final_subroutine_args:
+                    return dom_info.final_subroutine_args[offset]
+                if dom_info.has_function_call:
+                    return None
+            cur = dom
+        return None
+
     def _find_dominator_subroutine_arg(self, offset: int) -> Optional[Expression]:
         if self.has_function_call:
             return None
@@ -3889,6 +3940,38 @@ class NodeState:
                 if dom_info.has_function_call:
                     return None
             cur = dom
+
+        parents = self.node.parents
+        if (
+            len(parents) >= 2
+            and all(
+                p.block.block_info is not None
+                and (isinstance(p, BasicNode) or p == self.node.immediate_dominator)
+                for p in parents
+            )
+        ):
+            parent_vals: List[Expression] = []
+            for p in parents:
+                v = self._lookup_arg_at_node(p, offset)
+                if v is None:
+                    return None
+                parent_vals.append(v)
+            if all(v == parent_vals[0] for v in parent_vals[1:]):
+                return parent_vals[0]
+            phi_var = Var(
+                self.stack_info,
+                prefix=f"var_sp{offset:X}",
+                is_planned=True,
+                type=Type.any_reg(),
+                is_emitted=True,
+            )
+            self.stack_info.temp_vars.append(phi_var)
+            phi_expr = PlannedPhiExpr(var=phi_var, type=phi_var.type, sources=[])
+            for p, val_p in zip(parents, parent_vals):
+                phi_var.type.unify(val_p.type)
+                val_p.use()
+                get_block_info(p).to_write.append(StoreStmt(source=val_p, dest=phi_expr))
+            return phi_expr
         return None
 
     def make_function_call(
@@ -4981,13 +5064,12 @@ def translate_to_ast(
 
     assign_naive_phis(used_naive_phis, stack_info)
 
-    # Promote GCC MIPS u8/u16 parameters whose only entry-value uses are prologue andi 0xFF/0xFFFF masks.
+    # Promote GCC MIPS u8/u16 parameters whose only entry-value uses are andi 0xFF/0xFFFF masks.
     if (
         not fn_sig.params_known
         and arch.arch == Target.ArchEnum.MIPS
         and options.target.compiler == Target.CompilerEnum.GCC
     ):
-        entry_refs = set(flow_graph.entry_node().block.instruction_refs)
         for arg in stack_info.arguments:
             reg = arg.loc.reg
             if reg is None or reg.register_name not in ("a0", "a1", "a2", "a3"):
@@ -4996,14 +5078,11 @@ def translate_to_ast(
             if not uses:
                 continue
             masks: Set[int] = set()
-            in_entry = False
             all_mask_uses = True
             for u in uses:
                 if not isinstance(u, InstrRef):
                     all_mask_uses = False
                     break
-                if u in entry_refs:
-                    in_entry = True
                 ins = u.instruction
                 if (
                     ins.mnemonic == "andi"
@@ -5016,7 +5095,7 @@ def translate_to_ast(
                 else:
                     all_mask_uses = False
                     break
-            if all_mask_uses and in_entry and len(masks) == 1:
+            if all_mask_uses and len(masks) == 1:
                 mask_v = next(iter(masks))
                 arg.type.unify(Type.u8() if mask_v == 0xFF else Type.u16())
 

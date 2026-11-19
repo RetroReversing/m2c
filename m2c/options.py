@@ -211,6 +211,9 @@ class Options:
             descending_regs=self.descending_regs,
             backwards_bss=self.backwards_bss,
             synth_structs=self.synth_structs,
+            fold_gcc_bool_bitwise=(
+                self.valid_syntax and self.target.compiler == Target.CompilerEnum.GCC
+            ),
         )
 
 
@@ -241,6 +244,7 @@ class Formatter:
     descending_regs: bool = False
     backwards_bss: bool = False
     synth_structs: bool = False
+    fold_gcc_bool_bitwise: bool = False
 
     def indent(self, line: str, indent: int = 0) -> str:
         return self.indent_step * max(indent + self.extra_indent, 0) + line

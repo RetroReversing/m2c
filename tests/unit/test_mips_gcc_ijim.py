@@ -21,13 +21,18 @@ def _named_io(text: str) -> io.StringIO:
     return buf
 
 
-def _run_m2c(src: str, extra_flags: list[str]) -> str:
+def _run_m2c(src: str, extra_flags: list[str], context: str = "") -> str:
     with tempfile.TemporaryDirectory(prefix="m2c_ijim_u_") as td:
         sp = Path(td) / "test.s"
         sp.write_text(src, encoding="utf-8")
+        flags = list(extra_flags)
+        if context:
+            cp = Path(td) / "ctx.c"
+            cp.write_text(context, encoding="utf-8")
+            flags = [*flags, "--context", str(cp)]
         out = io.StringIO()
         err = io.StringIO()
-        opts = parse_flags([*extra_flags, str(sp)])
+        opts = parse_flags([*flags, str(sp)])
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             rc = run(opts)
         assert rc == 0, f"m2c failed: {err.getvalue()}\n{out.getvalue()}"
@@ -404,6 +409,160 @@ glabel synth_fn
         self.assertIn("typedef struct M2cAutoStruct_synth_fn_arg0", out)
         self.assertIn("arg0->f_0x14", out)
         self.assertNotIn("M2C_FIELD", out)
+
+    def test_wave31_synth_structs_bare_deref_and_unk(self) -> None:
+        from m2c.main import _synthesize_structs_in_c
+
+        c_src = (
+            "s32 synth_v2(void *arg0, s32 *arg1, s32 arg2) {\n"
+            "    s32 *temp_v0;\n"
+            "\n"
+            "    temp_v0 = arg1;\n"
+            "    *arg1 = *temp_v0 * arg2;\n"
+            "    M2C_FIELD(arg1, f32 *, 4) = 1.5f;\n"
+            "    M2C_FIELD(arg0, M2C_UNK **, 0) = NULL;\n"
+            "    M2C_FIELD(arg0, M2C_UNK32 *, 4) = arg2;\n"
+            "    return arg1 != NULL;\n"
+            "}\n"
+        )
+        out = _synthesize_structs_in_c(c_src, "synth_v2")
+        self.assertIn("typedef struct M2cAutoStruct_synth_v2_arg0", out)
+        self.assertIn("typedef struct M2cAutoStruct_synth_v2_arg1", out)
+        self.assertIn("void *f_0x0;", out)
+        self.assertIn("s32 f_0x4;", out)
+        self.assertIn("arg1->f_0x0 =", out)
+        self.assertIn("arg1->f_0x4 = 1.5f;", out)
+        self.assertIn("arg0->f_0x0 = NULL;", out)
+        self.assertIn("arg0->f_0x4 = arg2;", out)
+        self.assertNotIn("M2C_FIELD", out)
+        self.assertIn("s32 *temp_v0;", out)
+
+    def test_wave31_ast_ftu_and_utf_collapse(self) -> None:
+        asm = """
+glabel ast_ftu_utf
+  lui $at, %hi(flt_2e31)
+  lwc1 $f4, %lo(flt_2e31)($at)
+  lui $s0, 0x8000
+  c.le.s $f4, $f12
+  nop
+  bc1t .L_ftu1_hi
+  nop
+  trunc.w.s $f2, $f12
+  j .L_ftu1_join
+  mfc1 $v0, $f2
+.L_ftu1_hi:
+  sub.s $f0, $f12, $f4
+  trunc.w.s $f2, $f0
+  mfc1 $v0, $f2
+  or $v0, $v0, $s0
+.L_ftu1_join:
+  sb $v0, 0x10($a0)
+  bgez $a1, .L_utf_pos
+  nop
+  cvt.s.w $f0, $a1
+  lui $at, %hi(flt_2e32)
+  lwc1 $f2, %lo(flt_2e32)($at)
+  j .L_utf_done
+  add.s $f0, $f0, $f2
+.L_utf_pos:
+  cvt.s.w $f0, $a1
+.L_utf_done:
+  jr $ra
+  swc1 $f0, 0x14($a0)
+
+.section .rodata
+glabel flt_2e31
+  .word 0x4f000000
+glabel flt_2e32
+  .word 0x4f800000
+"""
+        out = _run_m2c(asm, ["--target", "mips-gcc-c", "--valid-syntax"])
+        self.assertNotIn("0x80000000", out)
+        self.assertNotIn("2.1474836", out)
+        self.assertNotIn("4.2949673", out)
+        self.assertIn("(u32)", out)
+        self.assertIn("(f32) (u32)", out)
+
+    def test_wave31_gcc_bool_bitwise_fold(self) -> None:
+        asm = """
+glabel bool_bit_fold
+  slti $v0, $a0, 4
+  slti $v1, $a1, 8
+  and $v0, $v0, $v1
+  bnez $v0, .L_hit
+  nop
+  jr $ra
+  li $v0, 0
+.L_hit:
+  jr $ra
+  li $v0, 1
+"""
+        out = _run_m2c(asm, ["--target", "mips-gcc-c", "--valid-syntax"])
+        self.assertNotIn(") & (", out)
+        self.assertTrue("||" in out or "&&" in out, out)
+
+    def test_wave31_branchless_max0_and_min0(self) -> None:
+        asm = """
+glabel max0_fold
+  nor $v0, $a0, $zero
+  sra $v0, $v0, 31
+  jr $ra
+  and $v0, $a0, $v0
+"""
+        out = _run_m2c(asm, ["--target", "mips-gcc-c", "--valid-syntax"])
+        self.assertIn("? 0 : arg0", out)
+        self.assertNotIn("~arg0", out)
+
+    def test_wave31_diamond_phi_stack_arg(self) -> None:
+        asm = """
+glabel diamond_stk
+  addiu $sp, $sp, -0x20
+  sw $ra, 0x1c($sp)
+  beqz $a0, .L_else
+  nop
+  li $v0, 10
+  b .L_call
+  sw $v0, 0x10($sp)
+.L_else:
+  li $v0, 20
+  sw $v0, 0x10($sp)
+.L_call:
+  move $a0, $zero
+  move $a1, $zero
+  move $a2, $zero
+  jal helper_fn5
+  move $a3, $zero
+  lw $ra, 0x1c($sp)
+  jr $ra
+  addiu $sp, $sp, 0x20
+"""
+        ctx = "typedef int s32;\nextern void helper_fn5(s32 a0, s32 a1, s32 a2, s32 a3, s32 a4);\n"
+        out = _run_m2c(asm, ["--target", "mips-gcc-c", "--valid-syntax"], context=ctx)
+        self.assertNotIn("Unable to find stack arg", out)
+        self.assertIn("helper_fn5(", out)
+
+    def test_wave31_loop_break_and_safe_continue(self) -> None:
+        asm = """
+glabel loop_brk
+  li $v0, 0
+.L_loop:
+  lw $v1, 0($a0)
+  beqz $v1, .L_exit
+  nop
+  bnez $a1, .L_latch
+  nop
+  addiu $v0, $v0, 1
+.L_latch:
+  addiu $a0, $a0, 4
+  bnez $a0, .L_loop
+  nop
+.L_exit:
+  jr $ra
+  nop
+"""
+        out = _run_m2c(asm, ["--target", "mips-gcc-c", "--valid-syntax"])
+        self.assertIn("break;", out)
+        self.assertNotIn("continue;", out)
 
 
 if __name__ == "__main__":

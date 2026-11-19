@@ -239,6 +239,55 @@ def handle_lw(args: InstrArgs) -> Expression:
     return handle_load(args, type=Type.reg32(likely_float=False))
 
 
+def handle_and(left: Expression, right: Expression) -> Expression:
+    def _match_sign_mask(mask_expr: Expression, x_expr: Expression) -> Optional[str]:
+        uw_m = early_unwrap_ints(mask_expr)
+        if not (
+            isinstance(uw_m, BinaryOp)
+            and uw_m.op == ">>"
+            and not uw_m.left.type.is_unsigned()
+            and isinstance(early_unwrap_ints(uw_m.right), Literal)
+            and early_unwrap_ints(uw_m.right).value == 31
+        ):
+            return None
+        uw_x = early_unwrap_ints(x_expr)
+        uw_base = early_unwrap_ints(uw_m.left)
+        if isinstance(uw_base, UnaryOp) and uw_base.op == "~":
+            inner = early_unwrap_ints(uw_base.expr)
+            if isinstance(inner, BinaryOp) and inner.op == "|" and early_unwrap_ints(inner.right) == Literal(0):
+                inner = early_unwrap_ints(inner.left)
+            if inner == uw_x:
+                return "max0"
+        elif isinstance(uw_base, BinaryOp) and uw_base.op == "^":
+            if (
+                isinstance(early_unwrap_ints(uw_base.right), Literal)
+                and early_unwrap_ints(uw_base.right).value in (-1, 0xFFFFFFFF)
+                and early_unwrap_ints(uw_base.left) == uw_x
+            ):
+                return "max0"
+        elif uw_base == uw_x:
+            return "min0"
+        return None
+
+    for cand_x, cand_mask in ((left, right), (right, left)):
+        kind = _match_sign_mask(cand_mask, cand_x)
+        if kind == "max0":
+            return TernaryOp(
+                BinaryOp.scmp(cand_x, "<", Literal(0)),
+                Literal(0),
+                cand_x,
+                type=Type.s32(),
+            )
+        if kind == "min0":
+            return TernaryOp(
+                BinaryOp.scmp(cand_x, "<", Literal(0)),
+                cand_x,
+                Literal(0),
+                type=Type.s32(),
+            )
+    return BinaryOp.int(left=left, op="&", right=right)
+
+
 def handle_or(
     left: Expression, right: Expression, *, is_arm: bool = False
 ) -> Expression:

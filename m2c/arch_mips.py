@@ -79,6 +79,7 @@ from .evaluate import (
     handle_add_float,
     handle_add_real,
     handle_addi_mips,
+    handle_and,
     handle_bgez,
     handle_conditional_move,
     handle_convert,
@@ -2106,7 +2107,7 @@ class MipsArch(Arch):
         "trunc.w.d": lambda a: handle_convert(a.dreg(1), Type.s32(), Type.f64()),
         # Bit arithmetic
         "ori": lambda a: handle_or(a.reg(1), a.u16_imm(2)),
-        "and": lambda a: BinaryOp.int(a.reg(1), "&", a.reg(2)),
+        "and": lambda a: handle_and(a.reg(1), a.reg(2)),
         "or": lambda a: BinaryOp.int(a.reg(1), "|", a.reg(2)),
         "not": lambda a: UnaryOp("~", a.reg(1), type=Type.intish()),
         "nor": lambda a: UnaryOp(

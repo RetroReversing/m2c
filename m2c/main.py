@@ -9,7 +9,7 @@ import sys
 import tempfile
 import traceback
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple, Union
+from typing import Callable, Dict, List, Optional, Set, Tuple, Union
 
 from .c_types import build_typemap, dump_typemap
 from .compiler_detect import detect_mips_compiler
@@ -455,10 +455,106 @@ def _find_unary_deref_spans(text: str, base: str) -> List[Tuple[int, int]]:
     return spans
 
 
+_CONST_PTR_BASE_ADD_RE = re.compile(r"\b([A-Za-z_]\w*)\b[ \t]*\+(?!=)[ \t]*(0x[0-9A-Fa-f]+|\d+)\b")
+
+
+def _has_disallowed_ptr_arith(stmt_no_fields: str, base: str) -> bool:
+    """Return True if `base` participates in subtraction or non-constant pointer addition."""
+    esc = re.escape(base)
+    # Disallow binary `other op base` (must have spaces around -/*/% so unary `*base` never matches)
+    if re.search(rf"(?:[ \t][+\-*/%][ \t]|<<|>>)[ \t]*\b{esc}\b", stmt_no_fields):
+        return True
+    # Disallow `base - ...` (negative offset / pointer diff)
+    if re.search(rf"\b{esc}\b[ \t]*-(?!=)[ \t]*[^\s=]", stmt_no_fields):
+        return True
+    # Check every `base + rhs`: allow ONLY pure integer literal `0x...` / digits
+    for m in re.finditer(rf"\b{esc}\b[ \t]*\+(?!=)[ \t]*([^\s,;)\]+*/%&|^<>!=]+|\()", stmt_no_fields):
+        rhs = m.group(1)
+        if not re.match(r"^(?:0x[0-9A-Fa-f]+|\d+)$", rhs):
+            return True
+    return False
+
+
+def _rewrite_outside_m2c_fields(stmt_str: str, fn: Callable[[str], str]) -> str:
+    mf_ranges = [(mm.start(), mm.end()) for mm in _M2C_FIELD_RE.finditer(stmt_str)]
+    seg_start = 0
+    parts: List[str] = []
+    for ms, me in mf_ranges + [(len(stmt_str), len(stmt_str))]:
+        chunk = stmt_str[seg_start:ms]
+        parts.append(fn(chunk))
+        if ms < me:
+            parts.append(stmt_str[ms:me])
+        seg_start = me
+    return "".join(parts)
+
+
+def _synthesize_stack_clusters_in_c(header_str: str, decl_str: str, stmt_str: str) -> Tuple[str, str]:
+    """Group contiguous 4-byte stack scalars `sp{X}, sp{X+4}, sp{X+8}[, sp{X+C}]` when `&sp{X}` is passed to calls."""
+    if "&sp" not in stmt_str or not decl_str:
+        return decl_str, stmt_str
+    decl_lines = decl_str.splitlines()
+    sp_decl_re = re.compile(r"^([ \t]*)(f32|s32|u32|M2C_UNK32)[ \t]+sp([0-9A-Fa-f]+)\s*;\s*$")
+    any_sp_re = re.compile(r"^[ \t]*\S+(?:\s*\*+)?[ \t]+sp([0-9A-Fa-f]+)\b")
+    sp_by_off: Dict[int, Tuple[int, str, str, str]] = {}
+    all_sp_offs: Set[int] = set()
+    for idx, ln in enumerate(decl_lines):
+        ma = any_sp_re.match(ln)
+        if ma:
+            all_sp_offs.add(int(ma.group(1), 16))
+        ms = sp_decl_re.match(ln)
+        if ms:
+            off = int(ms.group(3), 16)
+            sp_by_off[off] = (idx, ms.group(1), ms.group(2), ms.group(3))
+
+    call_addr_offs = {int(m.group(1), 16) for m in re.finditer(r"(?<=[(, \t])&sp([0-9A-Fa-f]+)\b", stmt_str)}
+    if not call_addr_offs or not sp_by_off:
+        return decl_str, stmt_str
+
+    consumed_offs: Set[int] = set()
+    lines_to_drop: Set[int] = set()
+    new_decl_lines = list(decl_lines)
+    cur_stmt = stmt_str
+
+    for off0 in sorted(call_addr_offs):
+        if off0 in consumed_offs or off0 not in sp_by_off:
+            continue
+        idx0, indent0, ty0, hex0 = sp_by_off[off0]
+        # Verify 3 or 4 contiguous 4-byte scalars with identical type and no overlapping intermediate offsets
+        count = 0
+        for step in range(4):
+            off_k = off0 + 4 * step
+            if any((off0 + 4 * (step - 1) < o < off_k) for o in all_sp_offs if step > 0):
+                break
+            if off_k in consumed_offs or off_k not in sp_by_off or sp_by_off[off_k][2] != ty0:
+                break
+            if step > 0 and re.search(rf"&sp{re.escape(sp_by_off[off_k][3])}\b", cur_stmt):
+                break
+            count = step + 1
+        if count < 3:
+            continue
+
+        group_offs = [off0 + 4 * k for k in range(count)]
+        consumed_offs.update(group_offs)
+        new_decl_lines[idx0] = f"{indent0}{ty0} sp{hex0}[{count}];"
+        for off_k in group_offs[1:]:
+            lines_to_drop.add(sp_by_off[off_k][0])
+
+        # Mark `&sp{hex0}` with temporary sentinel so bare `sp{hex0}` -> `sp{hex0}[0]` does not clobber decay
+        sentinel = f"__M2C_SP_ADDR_{hex0}__"
+        cur_stmt = re.sub(rf"&sp{re.escape(hex0)}\b", sentinel, cur_stmt)
+        for k, off_k in enumerate(group_offs):
+            hex_k = sp_by_off[off_k][3]
+            cur_stmt = re.sub(rf"\bsp{re.escape(hex_k)}\b", f"sp{hex0}[{k}]", cur_stmt)
+        cur_stmt = cur_stmt.replace(sentinel, f"sp{hex0}")
+
+    if not lines_to_drop and len(new_decl_lines) == len(decl_lines):
+        return decl_str, stmt_str
+    kept_decls = [ln for i, ln in enumerate(new_decl_lines) if i not in lines_to_drop]
+    return "\n".join(kept_decls), cur_stmt
+
+
 def _synthesize_structs_in_c(fn_text: str, fn_name: str) -> str:
     """Promote simple `M2C_FIELD(base, T *, off)` (plus `*base` at +0) clusters into C typedef structs."""
-    if "M2C_FIELD(" not in fn_text:
-        return fn_text
     lines = fn_text.splitlines()
     brace_idx = next((i for i, l in enumerate(lines) if "{" in l), None)
     if brace_idx is None:
@@ -554,10 +650,7 @@ def _synthesize_structs_in_c(fn_text: str, fn_name: str) -> str:
             elif len(set(strides_found)) > 1:
                 continue
 
-            if re.search(
-                rf"\(\s*(?:[^)]*\b)?{re.escape(base)}\s*(?:\+|-)\s*(?!(?:0x[0-9A-Fa-f]+|\d+)\b)",
-                stmt_no_fields,
-            ):
+            if _has_disallowed_ptr_arith(stmt_no_fields, base):
                 continue
 
             if len(flds) < 2 and stride_bytes is None:
@@ -635,31 +728,34 @@ def _synthesize_structs_in_c(fn_text: str, fn_name: str) -> str:
 
             # Rewrite unary *base / *(base) outside remaining M2C_FIELD(...) arguments -> base->f_0x0
             if unary_spans:
-                out_chunks: List[str] = []
-                last_end = 0
-                cur_pos = 0
-                # Rewrite while skipping any remaining M2C_FIELD(...) substrings unchanged
-                mf_iter = list(_M2C_FIELD_RE.finditer(stmt_str))
-                mf_ranges = [(mm.start(), mm.end()) for mm in mf_iter]
-                seg_start = 0
-                seg_parts: List[str] = []
-                for ms, me in mf_ranges + [(len(stmt_str), len(stmt_str))]:
-                    chunk = stmt_str[seg_start:ms]
+                def _repl_unary_chunk(chunk: str) -> str:
                     c_spans = _find_unary_deref_spans(chunk, base)
-                    if c_spans:
-                        rebuilt: List[str] = []
-                        p0 = 0
-                        for us, ue in c_spans:
-                            rebuilt.append(chunk[p0:us])
-                            rebuilt.append(f"{base}->f_0x0")
-                            p0 = ue
-                        rebuilt.append(chunk[p0:])
-                        chunk = "".join(rebuilt)
-                    seg_parts.append(chunk)
-                    if ms < me:
-                        seg_parts.append(stmt_str[ms:me])
-                    seg_start = me
-                stmt_str = "".join(seg_parts)
+                    if not c_spans:
+                        return chunk
+                    rebuilt: List[str] = []
+                    p0 = 0
+                    for us, ue in c_spans:
+                        rebuilt.append(chunk[p0:us])
+                        rebuilt.append(f"{base}->f_0x0")
+                        p0 = ue
+                    rebuilt.append(chunk[p0:])
+                    return "".join(rebuilt)
+
+                stmt_str = _rewrite_outside_m2c_fields(stmt_str, _repl_unary_chunk)
+
+            # Rewrite constant-offset `base + 0xOFF` -> `(&base->f_0xOFF)` or `((u8 *) base + 0xOFF)`
+            add_pat = re.compile(rf"\b{re.escape(base)}\b[ \t]*\+(?!=)[ \t]*(0x[0-9A-Fa-f]+|\d+)\b")
+
+            def _repl_add_chunk(chunk: str) -> str:
+                def _sub_add(am: re.Match[str]) -> str:
+                    ov = int(am.group(1), 0) * elem_sz
+                    if ov in flds:
+                        return f"(&{base}->f_0x{ov:X})"
+                    return f"((u8 *) {base} + 0x{ov:X})"
+
+                return add_pat.sub(_sub_add, chunk)
+
+            stmt_str = _rewrite_outside_m2c_fields(stmt_str, _repl_add_chunk)
 
             if stride_bytes is not None:
                 stmt_str = re.sub(
@@ -676,10 +772,11 @@ def _synthesize_structs_in_c(fn_text: str, fn_name: str) -> str:
         if not added_this_pass:
             break
 
-    if not typedefs:
+    new_decl_str, new_stmt_str = _synthesize_stack_clusters_in_c(header_str, decl_str, stmt_str)
+    if not typedefs and new_decl_str == decl_str and new_stmt_str == stmt_str:
         return fn_text
-    body_out = (decl_str + "\n" + stmt_str) if decl_str else stmt_str
-    return "\n".join(typedefs) + "\n" + header_str + "\n" + body_out
+    body_out = (new_decl_str + "\n" + new_stmt_str) if new_decl_str else new_stmt_str
+    return ("\n".join(typedefs) + "\n" if typedefs else "") + header_str + "\n" + body_out
 
 
 def parse_flags(flags: List[str]) -> Options:

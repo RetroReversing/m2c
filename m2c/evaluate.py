@@ -288,6 +288,24 @@ def handle_and(left: Expression, right: Expression) -> Expression:
     return BinaryOp.int(left=left, op="&", right=right)
 
 
+def _extract_neg_cmp_mask(expr: Expression) -> Optional[Tuple[Condition, int]]:
+    uw = early_unwrap_ints(expr)
+    if not (isinstance(uw, BinaryOp) and uw.op == "&"):
+        return None
+    for a, b in ((uw.left, uw.right), (uw.right, uw.left)):
+        ua = early_unwrap_ints(a)
+        ub = early_unwrap_ints(b)
+        if isinstance(ub, Literal):
+            cmp_inner: Optional[Expression] = None
+            if isinstance(ua, UnaryOp) and ua.op == "-":
+                cmp_inner = early_unwrap(ua.expr)
+            elif isinstance(ua, BinaryOp) and ua.op == "-" and early_unwrap_ints(ua.left) == Literal(0):
+                cmp_inner = early_unwrap(ua.right)
+            if isinstance(cmp_inner, BinaryOp) and cmp_inner.is_comparison():
+                return (cmp_inner, ub.value)
+    return None
+
+
 def handle_or(
     left: Expression, right: Expression, *, is_arm: bool = False
 ) -> Expression:
@@ -301,6 +319,13 @@ def handle_or(
         return right
     if isinstance(right, Literal) and right.value == 0:
         return left
+
+    for a, b in ((left, right), (right, left)):
+        m = _extract_neg_cmp_mask(a)
+        ub = early_unwrap_ints(b)
+        if m is not None and isinstance(ub, Literal):
+            cmp_e, k_val = m
+            return TernaryOp(cmp_e, Literal(k_val | ub.value), Literal(ub.value), type=Type.s32())
 
     if isinstance(left, Literal) and isinstance(right, Literal):
         if (((left.value & 0xFFFF) == 0 and (right.value & 0xFFFF0000) == 0)) or (
@@ -366,6 +391,12 @@ def handle_xor(left: Expression, right: Expression) -> Expression:
         uw_left = early_unwrap(left)
         if isinstance(uw_left, BinaryOp) and uw_left.is_comparison():
             return uw_left.negated()
+    for a, b in ((left, right), (right, left)):
+        m = _extract_neg_cmp_mask(a)
+        ub = early_unwrap_ints(b)
+        if m is not None and isinstance(ub, Literal):
+            cmp_e, k_val = m
+            return TernaryOp(cmp_e, Literal(k_val ^ ub.value), Literal(ub.value), type=Type.s32())
     return BinaryOp.int(left=left, op="^", right=right)
 
 

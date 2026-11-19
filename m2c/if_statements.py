@@ -33,11 +33,14 @@ from .translate import (
     Condition,
     EvalOnceExpr,
     EvalOnceStmt,
+    ExprCondition,
     Expression,
     Formatter,
     FunctionInfo,
     GlobalSymbol,
     Literal,
+    NaivePhiExpr,
+    PlannedPhiExpr,
     SetNaivePhiStmt,
     Statement as TrStatement,
     StoreStmt,
@@ -90,6 +93,19 @@ class IfElseStatement:
         condition = simplify_condition(self.condition)
         if fmt.fold_gcc_bool_bitwise:
             condition = simplify_condition(fold_bool_bitwise(condition))
+        if_b = self.if_body
+        else_b = self.else_body
+        if (
+            fmt.fold_gcc_bool_bitwise
+            and else_b is not None
+            and not else_b.is_empty()
+            and else_b.get_lone_if_statement() is None
+            and if_b.get_lone_if_statement() is None
+            and isinstance(condition, UnaryOp)
+            and condition.op == "!"
+        ):
+            condition = simplify_condition(condition.expr)
+            if_b, else_b = else_b, if_b
         cond_str = format_expr(condition, fmt)
         after_ifelse = f"\n{space}" if fmt.coding_style.newline_after_if else " "
         before_else = f"\n{space}" if fmt.coding_style.newline_before_else else " "
@@ -97,12 +113,12 @@ class IfElseStatement:
             if_str = "\n".join(
                 [
                     f"{space}if ({cond_str}){after_ifelse}{{",
-                    self.if_body.format(fmt),  # has its own indentation
+                    if_b.format(fmt),  # has its own indentation
                     f"{space}}}",
                 ]
             )
-        if self.else_body is not None and not self.else_body.is_empty():
-            sub_if = self.else_body.get_lone_if_statement()
+        if else_b is not None and not else_b.is_empty():
+            sub_if = else_b.get_lone_if_statement()
             if sub_if:
                 sub_if_str = sub_if.format(fmt).lstrip()
                 else_str = f"{before_else}else {sub_if_str}"
@@ -111,7 +127,7 @@ class IfElseStatement:
                     else_str = "\n".join(
                         [
                             f"{before_else}else{after_ifelse}{{",
-                            self.else_body.format(fmt),
+                            else_b.format(fmt),
                             f"{space}}}",
                         ]
                     )
@@ -1372,11 +1388,50 @@ def detect_loop(
                     new_end = back_node
                     exit_target = cand_exit
                     used_early_ret_fallback = True
+        elif (
+            context.fmt.valid_syntax
+            and context.options.target.compiler == Target.CompilerEnum.GCC
+            and isinstance(back_node, BasicNode)
+            and back_node.successor == start
+        ):
+            non_ret_exits: Set[Node] = set()
+            exits_valid = True
+            for u in start.loop.nodes:
+                for v in u.children():
+                    if v in start.loop.nodes:
+                        continue
+                    if v != end and _is_early_return_subgraph(v, set(start.loop.nodes), terminal):
+                        continue
+                    non_ret_exits.add(v)
+            if len(non_ret_exits) == 1:
+                cand_exit = next(iter(non_ret_exits))
+                if end in cand_exit.postdominators:
+                    can_progress: Set[Node] = {back_node}
+                    changed = True
+                    while changed:
+                        changed = False
+                        for u in start.loop.nodes:
+                            if u not in can_progress and any(
+                                (v in can_progress and v in start.loop.nodes)
+                                or v == cand_exit
+                                or _is_early_return_subgraph(v, set(start.loop.nodes), terminal)
+                                for v in u.children()
+                            ):
+                                can_progress.add(u)
+                                changed = True
+                    if exits_valid and start in can_progress and can_progress == start.loop.nodes:
+                        condition = ExprCondition(Literal(1), Type.boolean())
+                        new_end = back_node
+                        exit_target = cand_exit
+                        used_early_ret_fallback = True
 
     if not condition or new_end is None:
         return None
 
-    is_empty_latch = not get_block_info(new_end).statements_to_write()
+    is_empty_latch = (
+        isinstance(new_end, ConditionalNode)
+        and not get_block_info(new_end).statements_to_write()
+    )
     cont_tgt: Optional[Node] = new_end if is_empty_latch else None
     if used_early_ret_fallback:
         saved_is_void = context.is_void
@@ -1813,10 +1868,17 @@ def _same_assign_dest(k1: str, d1: object, k2: str, d2: object) -> bool:
     return False
 
 
-def _strip_trunc_int_cast(expr: Expression) -> Tuple[Expression, Optional[Type]]:
+def _strip_trunc_int_cast(expr: Expression) -> Tuple[Expression, Optional[Tuple[str, object]]]:
     u = late_unwrap(expr)
     if isinstance(u, Cast) and u.type.is_int() and u.type.get_size_bits() in (8, 16):
-        return (u.expr, u.type)
+        return (u.expr, ("cast", u.type))
+    if (
+        isinstance(u, BinaryOp)
+        and u.op == "&"
+        and isinstance(early_unwrap_ints(u.right), Literal)
+        and early_unwrap_ints(u.right).value in (0xFF, 0xFFFF)
+    ):
+        return (u.left, ("mask", early_unwrap_ints(u.right).value))
     return (expr, None)
 
 
@@ -1859,18 +1921,109 @@ def _match_utf_cond(cond: Condition) -> Optional[Tuple[Expression, bool]]:
     return None
 
 
+def _target_identity(target: object) -> Optional[int]:
+    uw = early_unwrap(target) if isinstance(target, Expression) else target
+    if isinstance(uw, NaivePhiExpr):
+        return id(uw.replacement_expr if uw.replacement_expr is not None else uw)
+    if isinstance(uw, PlannedPhiExpr):
+        return id(uw.var)
+    if isinstance(uw, EvalOnceExpr):
+        return id(uw.var)
+    if uw is not None:
+        return id(uw)
+    return None
+
+
+def _collect_sign_bit_var_ids(body: Body) -> Set[int]:
+    """Return ids of vars/phis assigned solely 0x80000000 across `body`."""
+    assigns: DefaultDict[int, List[bool]] = defaultdict(list)
+
+    def _walk(b: Body) -> None:
+        for s in b.statements:
+            if isinstance(s, SimpleStatement) and s.contents is not None:
+                c = s.contents
+                if isinstance(c, SetNaivePhiStmt):
+                    k = _target_identity(c.phi)
+                    v = early_unwrap_ints(c.expr)
+                    if k is not None:
+                        assigns[k].append(isinstance(v, Literal) and (v.value & 0xFFFFFFFF) == 0x80000000)
+                elif isinstance(c, EvalOnceStmt):
+                    v = early_unwrap_ints(c.expr.wrapped_expr)
+                    assigns[id(c.expr.var)].append(
+                        isinstance(v, Literal) and (v.value & 0xFFFFFFFF) == 0x80000000
+                    )
+                elif isinstance(c, StoreStmt) and isinstance(c.dest, PlannedPhiExpr):
+                    v = early_unwrap_ints(c.source)
+                    assigns[id(c.dest.var)].append(
+                        isinstance(v, Literal) and (v.value & 0xFFFFFFFF) == 0x80000000
+                    )
+            elif isinstance(s, IfElseStatement):
+                _walk(s.if_body)
+                if s.else_body is not None:
+                    _walk(s.else_body)
+            elif isinstance(s, (DoWhileLoop, SwitchStatement)):
+                _walk(s.body)
+
+    _walk(body)
+    return {k for k, flags in assigns.items() if flags and all(flags)}
+
+
+def _is_sign_bit_expr(expr: Expression, sign_bit_ids: Set[int]) -> bool:
+    u = early_unwrap_ints(expr)
+    if isinstance(u, Literal) and (u.value & 0xFFFFFFFF) == 0x80000000:
+        return True
+    lu = late_unwrap(expr)
+    tid = _target_identity(lu)
+    if tid is not None and tid in sign_bit_ids:
+        return True
+    tid2 = _target_identity(u)
+    return tid2 is not None and tid2 in sign_bit_ids
+
+
+def _unwrap_assign(
+    stmt: Statement,
+) -> Optional[Tuple[str, object, Expression, SimpleStatement]]:
+    if not isinstance(stmt, SimpleStatement):
+        return None
+    ct = stmt.contents
+    if isinstance(ct, StoreStmt):
+        return ("store", ct.dest, ct.source, stmt)
+    if isinstance(ct, SetNaivePhiStmt):
+        return ("phi", ct.phi, ct.expr, stmt)
+    if isinstance(ct, EvalOnceStmt):
+        e = ct.expr
+        if not (e.emit_exactly_once and not e.is_used) and e.var.is_emitted:
+            return ("eval", e.var, e.wrapped_expr, stmt)
+    return None
+
+
+def _same_simple_stmt(s1: Statement, s2: Statement) -> bool:
+    a1 = _unwrap_assign(s1)
+    a2 = _unwrap_assign(s2)
+    if a1 is None or a2 is None or not _same_assign_dest(a1[0], a1[1], a2[0], a2[1]):
+        return False
+    return early_unwrap(a1[2]) == early_unwrap(a2[2])
+
+
 def _collapse_ftu_pair(
-    x_cond: Expression, hi_rhs: Expression, lo_rhs: Expression
+    x_cond: Expression,
+    hi_rhs: Expression,
+    lo_rhs: Expression,
+    sign_bit_ids: Set[int],
 ) -> Optional[Expression]:
     hi_inner, hi_ot = _strip_trunc_int_cast(hi_rhs)
     lo_inner, lo_ot = _strip_trunc_int_cast(lo_rhs)
     if (hi_ot is None) != (lo_ot is None):
         return None
     if lo_ot is not None and hi_ot is not None:
-        if (
-            lo_ot.get_size_bits() != hi_ot.get_size_bits()
-            or lo_ot.is_unsigned() != hi_ot.is_unsigned()
-        ):
+        if lo_ot[0] != hi_ot[0]:
+            return None
+        if lo_ot[0] == "cast":
+            lt: Type = lo_ot[1]  # type: ignore[assignment]
+            ht: Type = hi_ot[1]  # type: ignore[assignment]
+            if lt.get_size_bits() != ht.get_size_bits() or lt.is_unsigned() != ht.is_unsigned():
+                return None
+        elif lo_ot[1] != hi_ot[1]:
             return None
 
     lo_u = early_unwrap(lo_inner)
@@ -1882,11 +2035,10 @@ def _collapse_ftu_pair(
     hi_u = early_unwrap(hi_inner)
     if not (isinstance(hi_u, BinaryOp) and hi_u.op == "|"):
         return None
-    h_l, h_r = early_unwrap(hi_u.left), early_unwrap(hi_u.right)
-    if isinstance(h_l, Literal) and (h_l.value & 0xFFFFFFFF) == 0x80000000:
-        sub_cast = h_r
-    elif isinstance(h_r, Literal) and (h_r.value & 0xFFFFFFFF) == 0x80000000:
-        sub_cast = h_l
+    if _is_sign_bit_expr(hi_u.left, sign_bit_ids):
+        sub_cast = early_unwrap(hi_u.right)
+    elif _is_sign_bit_expr(hi_u.right, sign_bit_ids):
+        sub_cast = early_unwrap(hi_u.left)
     else:
         return None
     if not (isinstance(sub_cast, Cast) and not sub_cast.reinterpret and sub_cast.type.is_int()):
@@ -1903,7 +2055,10 @@ def _collapse_ftu_pair(
     x_keep = late_unwrap(lo_u.expr)
     out_expr: Expression = Cast(expr=x_keep, type=Type.u32(), reinterpret=False, silent=False)
     if lo_ot is not None:
-        out_expr = Cast(expr=out_expr, type=lo_ot, reinterpret=True, silent=False)
+        if lo_ot[0] == "cast":
+            out_expr = Cast(expr=out_expr, type=lo_ot[1], reinterpret=True, silent=False)  # type: ignore[arg-type]
+        else:
+            out_expr = BinaryOp.int(left=out_expr, op="&", right=Literal(int(lo_ot[1])))  # type: ignore[arg-type]
     return out_expr
 
 
@@ -1939,51 +2094,197 @@ def _collapse_utf_pair(
     )
 
 
-def _collapse_gcc_ftu_utf_ifs(body: Body, context: Context) -> None:
+def _collapse_gcc_ftu_utf_ifs(
+    body: Body, context: Context, sign_bit_ids: Optional[Set[int]] = None
+) -> None:
+    if sign_bit_ids is None:
+        sign_bit_ids = _collect_sign_bit_var_ids(body)
     new_stmts: List[Statement] = []
     for st in body.statements:
         if isinstance(st, IfElseStatement):
-            _collapse_gcc_ftu_utf_ifs(st.if_body, context)
+            _collapse_gcc_ftu_utf_ifs(st.if_body, context, sign_bit_ids)
             if st.else_body is not None:
-                _collapse_gcc_ftu_utf_ifs(st.else_body, context)
-                a1 = _extract_single_assign(st.if_body, context)
-                a2 = _extract_single_assign(st.else_body, context)
-                if a1 is not None and a2 is not None and _same_assign_dest(a1[0], a1[1], a2[0], a2[1]):
-                    kind, dest, src1, _ = a1
-                    src2 = a2[2]
-                    collapsed: Optional[Expression] = None
-                    ftu_c = _match_ftu_cond(st.condition)
-                    if ftu_c is not None:
-                        x_cond, true_is_hi = ftu_c
-                        hi_src, lo_src = (src1, src2) if true_is_hi else (src2, src1)
-                        collapsed = _collapse_ftu_pair(x_cond, hi_src, lo_src)
-                    else:
-                        utf_c = _match_utf_cond(st.condition)
-                        if utf_c is not None:
-                            x_cond, true_is_lt = utf_c
-                            lt_src, ge_src = (src1, src2) if true_is_lt else (src2, src1)
-                            collapsed = _collapse_utf_pair(x_cond, lt_src, ge_src)
-                    if collapsed is not None:
-                        if kind == "store":
-                            new_tr: TrStatement = StoreStmt(source=collapsed, dest=dest)  # type: ignore[arg-type]
-                        elif kind == "phi":
-                            new_tr = SetNaivePhiStmt(phi=dest, expr=collapsed)  # type: ignore[arg-type]
-                        else:
-                            orig_ct = a1[3].contents
-                            assert isinstance(orig_ct, EvalOnceStmt)
-                            new_tr = EvalOnceStmt(
-                                replace(
-                                    orig_ct.expr,
-                                    wrapped_expr=collapsed,
-                                    type=collapsed.type,
-                                )
-                            )
-                        new_stmts.append(SimpleStatement(new_tr))
-                        continue
+                _collapse_gcc_ftu_utf_ifs(st.else_body, context, sign_bit_ids)
+                no_labels = not any(
+                    isinstance(s, LabelStatement)
+                    and (s.node in context.goto_nodes or s.node in context.case_nodes)
+                    for b_chk in (st.if_body, st.else_body)
+                    for s in b_chk.statements
+                )
+                wr1 = [s for s in st.if_body.statements if s.should_write()]
+                wr2 = [s for s in st.else_body.statements if s.should_write()]
+                if no_labels and wr1 and len(wr1) == len(wr2):
+                    pref: List[Statement] = []
+                    suff: List[Statement] = []
+                    lo_i = 0
+                    hi_i = len(wr1) - 1
+                    while lo_i < hi_i and _same_simple_stmt(wr1[lo_i], wr2[lo_i]):
+                        pref.append(wr1[lo_i])
+                        lo_i += 1
+                    while hi_i > lo_i and _same_simple_stmt(wr1[hi_i], wr2[hi_i]):
+                        suff.insert(0, wr1[hi_i])
+                        hi_i -= 1
+                    if lo_i == hi_i:
+                        a1 = _unwrap_assign(wr1[lo_i])
+                        a2 = _unwrap_assign(wr2[lo_i])
+                        if a1 is not None and a2 is not None and _same_assign_dest(a1[0], a1[1], a2[0], a2[1]):
+                            kind, dest, src1, _ = a1
+                            src2 = a2[2]
+                            collapsed: Optional[Expression] = None
+                            ftu_c = _match_ftu_cond(st.condition)
+                            if ftu_c is not None:
+                                x_cond, true_is_hi = ftu_c
+                                hi_src, lo_src = (src1, src2) if true_is_hi else (src2, src1)
+                                collapsed = _collapse_ftu_pair(x_cond, hi_src, lo_src, sign_bit_ids)
+                            else:
+                                utf_c = _match_utf_cond(st.condition)
+                                if utf_c is not None:
+                                    x_cond, true_is_lt = utf_c
+                                    lt_src, ge_src = (src1, src2) if true_is_lt else (src2, src1)
+                                    collapsed = _collapse_utf_pair(x_cond, lt_src, ge_src)
+                            if collapsed is not None:
+                                if kind == "store":
+                                    new_tr: TrStatement = StoreStmt(source=collapsed, dest=dest)  # type: ignore[arg-type]
+                                elif kind == "phi":
+                                    new_tr = SetNaivePhiStmt(phi=dest, expr=collapsed)  # type: ignore[arg-type]
+                                else:
+                                    orig_ct = a1[3].contents
+                                    assert isinstance(orig_ct, EvalOnceStmt)
+                                    new_tr = EvalOnceStmt(
+                                        replace(
+                                            orig_ct.expr,
+                                            wrapped_expr=collapsed,
+                                            type=collapsed.type,
+                                        )
+                                    )
+                                new_stmts.extend(pref)
+                                new_stmts.append(SimpleStatement(new_tr))
+                                new_stmts.extend(suff)
+                                continue
         elif isinstance(st, (DoWhileLoop, SwitchStatement)):
-            _collapse_gcc_ftu_utf_ifs(st.body, context)
+            _collapse_gcc_ftu_utf_ifs(st.body, context, sign_bit_ids)
         new_stmts.append(st)
     body.statements = new_stmts
+
+
+def _collapse_assign_goto_returns(body: Body, context: Context) -> None:
+    """Fold `phi_var = rhs; goto block_ret;` into `return rhs;` when block_ret only returns `phi_var`."""
+    ret_var_by_label: Dict[str, Tuple[int, Optional[Cast]]] = {}
+    for node in context.flow_graph.nodes:
+        ret_node: Optional[ReturnNode] = None
+        if isinstance(node, ReturnNode):
+            ret_node = node
+        elif (
+            isinstance(node, BasicNode)
+            and isinstance(node.successor, ReturnNode)
+            and node.block.block_info is not None
+            and not get_block_info(node).statements_to_write()
+        ):
+            ret_node = node.successor
+        if ret_node is None or ret_node.block.is_safeguard:
+            continue
+        rinfo = ret_node.block.block_info
+        if not isinstance(rinfo, BlockInfo) or rinfo.statements_to_write() or rinfo.return_value is None:
+            continue
+        rv = late_unwrap(rinfo.return_value)
+        outer_cast: Optional[Cast] = None
+        if isinstance(rv, Cast) and not isinstance(rv.expr, Cast):
+            outer_cast = rv
+            rv = late_unwrap(rv.expr)
+        tid = _target_identity(rv)
+        if tid is not None:
+            ret_var_by_label[label_for_node(context, node)] = (tid, outer_cast)
+
+    if not ret_var_by_label:
+        return
+
+    def _walk(b: Body) -> None:
+        wr = b.statements
+        out: List[Statement] = []
+        i = 0
+        while i < len(wr):
+            s0 = wr[i]
+            if isinstance(s0, IfElseStatement):
+                _walk(s0.if_body)
+                if s0.else_body is not None:
+                    _walk(s0.else_body)
+                out.append(s0)
+                i += 1
+                continue
+            if isinstance(s0, (DoWhileLoop, SwitchStatement)):
+                _walk(s0.body)
+                out.append(s0)
+                i += 1
+                continue
+            # Look ahead to next writable statement ignoring non-writable/Label-less placeholders
+            nxt_i = i + 1
+            while nxt_i < len(wr) and not wr[nxt_i].should_write():
+                nxt_i += 1
+            if (
+                nxt_i < len(wr)
+                and isinstance(s0, SimpleStatement)
+                and isinstance(wr[nxt_i], SimpleStatement)
+                and wr[nxt_i].is_jump
+                and isinstance(wr[nxt_i].contents, str)
+                and wr[nxt_i].contents.startswith("goto ")
+                and wr[nxt_i].contents.endswith(";")
+                and nxt_i == i + 1
+            ):
+                lbl = wr[nxt_i].contents[5:-1]
+                if lbl in ret_var_by_label and s0.contents is not None and not s0.comments:
+                    tid_ret, outer_c = ret_var_by_label[lbl]
+                    rhs_e: Optional[Expression] = None
+                    tid_lhs: Optional[int] = None
+                    if isinstance(s0.contents, SetNaivePhiStmt):
+                        tid_lhs = _target_identity(s0.contents.phi)
+                        rhs_e = s0.contents.expr
+                    elif isinstance(s0.contents, StoreStmt) and isinstance(s0.contents.dest, PlannedPhiExpr):
+                        tid_lhs = _target_identity(s0.contents.dest)
+                        rhs_e = s0.contents.source
+                    if tid_lhs is not None and tid_lhs == tid_ret and rhs_e is not None:
+                        ret_expr = (
+                            Cast(
+                                expr=rhs_e,
+                                type=outer_c.type,
+                                reinterpret=outer_c.reinterpret,
+                                silent=outer_c.silent,
+                            )
+                            if outer_c is not None
+                            else rhs_e
+                        )
+                        ret_s = format_expr(ret_expr, context.fmt)
+                        out.append(SimpleStatement(f"return {ret_s};", is_jump=True))
+                        context.is_void = False
+                        i = nxt_i + 1
+                        continue
+            out.append(s0)
+            i += 1
+        b.statements = out
+
+    _walk(body)
+
+    # Prune any goto_nodes no longer targeted by any surviving goto statement
+    used_labels: Set[str] = set()
+
+    def _collect_gotos(b: Body) -> None:
+        for s in b.statements:
+            if (
+                isinstance(s, SimpleStatement)
+                and s.should_write()
+                and isinstance(s.contents, str)
+                and s.contents.startswith("goto ")
+                and s.contents.endswith(";")
+            ):
+                used_labels.add(s.contents[5:-1])
+            elif isinstance(s, IfElseStatement):
+                _collect_gotos(s.if_body)
+                if s.else_body is not None:
+                    _collect_gotos(s.else_body)
+            elif isinstance(s, (DoWhileLoop, SwitchStatement)):
+                _collect_gotos(s.body)
+
+    _collect_gotos(body)
+    context.goto_nodes = {n for n in context.goto_nodes if label_for_node(context, n) in used_labels}
 
 
 def build_body(context: Context, options: Options) -> Body:
@@ -1997,6 +2298,7 @@ def build_body(context: Context, options: Options) -> Body:
         body.elide_empty_returns()
         if options.valid_syntax and options.target.compiler == Target.CompilerEnum.GCC:
             _collapse_gcc_ftu_utf_ifs(body, context)
+            _collapse_assign_goto_returns(body, context)
     else:
         body = Body(print_node_comment=context.options.debug)
         if options.ifs and not is_reducible:

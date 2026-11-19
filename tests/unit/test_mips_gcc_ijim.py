@@ -564,6 +564,162 @@ glabel loop_brk
         self.assertIn("break;", out)
         self.assertNotIn("continue;", out)
 
+    def test_wave32_synth_structs_const_offset_and_stack_vec3(self) -> None:
+        from m2c.main import _synthesize_structs_in_c
+
+        c_src = (
+            "void vec_recv(void *arg0, f32 arg1) {\n"
+            "    f32 sp10;\n"
+            "    f32 sp14;\n"
+            "    f32 sp18;\n"
+            "\n"
+            "    sp10 = arg1;\n"
+            "    sp14 = 0.0f;\n"
+            "    sp18 = arg1;\n"
+            "    M2C_FIELD(arg0, s32 *, 0) = 1;\n"
+            "    M2C_FIELD(arg0, s32 *, 0x2C) = 2;\n"
+            "    os_recv_mesg(arg0 + 0x2C, (s32) &sp10);\n"
+            "}\n"
+        )
+        out = _synthesize_structs_in_c(c_src, "vec_recv")
+        self.assertIn("typedef struct M2cAutoStruct_vec_recv_arg0", out)
+        self.assertIn("arg0->f_0x2C = 2;", out)
+        self.assertIn("(&arg0->f_0x2C)", out)
+        self.assertIn("f32 sp10[3];", out)
+        self.assertIn("sp10[0] = arg1;", out)
+        self.assertIn("sp10[2] = arg1;", out)
+        self.assertIn("sp10);", out)
+        self.assertNotIn("&sp10", out)
+
+    def test_wave32_ftu_mask_hoisted_var_and_sunk_stmt(self) -> None:
+        asm = """
+glabel ftu_variants
+  lui $t0, 0x8000
+  lui $at, %hi(flt_2e31)
+  lwc1 $f4, %lo(flt_2e31)($at)
+  li $t1, 1
+  c.le.s $f4, $f12
+  nop
+  bc1t .L_big
+  nop
+  trunc.w.s $f2, $f12
+  mfc1 $v0, $f2
+  andi $v0, $v0, 0xFFFF
+  j .L_done
+  sw $t1, 4($a0)
+.L_big:
+  sub.s $f0, $f12, $f4
+  trunc.w.s $f2, $f0
+  mfc1 $v0, $f2
+  or $v0, $v0, $t0
+  andi $v0, $v0, 0xFFFF
+  sw $t1, 4($a0)
+.L_done:
+  jr $ra
+  sw $v0, 0($a0)
+
+.section .rodata
+glabel flt_2e31
+  .word 0x4f000000
+"""
+        out = _run_m2c(asm, ["--target", "mips-gcc-c", "--valid-syntax"])
+        self.assertIn("(u32)", out)
+        self.assertNotIn("2.1474836", out)
+        self.assertNotIn("0x80000000", out)
+
+    def test_wave32_assign_goto_return_collapse(self) -> None:
+        asm = """
+glabel assign_ret
+  beqz $a0, .L_zero
+  nop
+  li $v0, 10
+  j .L_end
+  nop
+.L_zero:
+  addiu $a1, $a1, 1
+  beqz $a1, .L_neg
+  nop
+  li $v0, 20
+  j .L_end
+  nop
+.L_neg:
+  li $v0, -1
+.L_end:
+  jr $ra
+  nop
+"""
+        out = _run_m2c(asm, ["--target", "mips-gcc-c", "--valid-syntax"])
+        self.assertIn("return 0xA;", out)
+        self.assertIn("return 0x14;", out)
+        self.assertNotIn("goto block_", out)
+
+    def test_wave32_uncond_backedge_loop_break(self) -> None:
+        asm = """
+glabel uncond_loop
+  li $v0, 0
+.L_hdr:
+  lw $v1, 0($a0)
+  beqz $v1, .L_after
+  nop
+  addiu $v0, $v0, 1
+  j .L_hdr
+  addiu $a0, $a0, 4
+.L_after:
+  jr $ra
+  addiu $v0, $v0, 5
+"""
+        out = _run_m2c(asm, ["--target", "mips-gcc-c", "--valid-syntax"])
+        self.assertNotIn("goto loop_", out)
+        self.assertIn("break;", out)
+        self.assertIn("while (", out)
+
+    def test_wave32_if_not_else_swap_and_redundant_cast(self) -> None:
+        asm = """
+glabel pol_swap
+  beqz $a0, .L_else
+  lh $v1, 0($a1)
+  addiu $v0, $zero, 1
+  j .L_join
+  sh $v1, 2($a1)
+.L_else:
+  addiu $v0, $zero, 2
+  sh $v1, 4($a1)
+.L_join:
+  addiu $v0, $v0, 3
+  jr $ra
+  nop
+"""
+        out = _run_m2c(asm, ["--target", "mips-gcc-c", "--valid-syntax"])
+        self.assertNotIn("(s32) (s16)", out)
+        # Verify UnaryOp('!') + else swap explicitly at AST level too
+        from m2c.if_statements import Body, IfElseStatement, SimpleStatement
+        from m2c.options import Formatter
+        from m2c.translate import BinaryOp, GlobalSymbol, Literal, UnaryOp
+        from m2c.types import Type
+        fmt = Formatter(valid_syntax=True, fold_gcc_bool_bitwise=True)
+        sym_e = GlobalSymbol("g_flags", Type.s32())
+        neg_c = UnaryOp("!", BinaryOp.int(sym_e, "&", Literal(4)), Type.boolean())
+        ib = Body(False, [SimpleStatement("x = 1;")])
+        eb = Body(False, [SimpleStatement("x = 2;")])
+        swapped = IfElseStatement(neg_c, ib, eb).format(fmt)
+        self.assertIn("if (g_flags & 4)", swapped)
+        self.assertNotIn("if (!(", swapped)
+        self.assertLess(swapped.index("x = 2;"), swapped.index("x = 1;"))
+
+    def test_wave32_branchless_ternary_or_xor(self) -> None:
+        asm = """
+glabel tern_or
+  andi $v0, $a0, 4
+  sltu $v0, $zero, $v0
+  subu $v0, $zero, $v0
+  andi $v0, $v0, 0x117
+  jr $ra
+  ori $v0, $v0, 0x115
+"""
+        out = _run_m2c(asm, ["--target", "mips-gcc-c", "--valid-syntax"])
+        self.assertIn("?", out)
+        self.assertNotIn("-((arg0 & 4)", out)
+
 
 if __name__ == "__main__":
     unittest.main()

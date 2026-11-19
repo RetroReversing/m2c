@@ -1439,6 +1439,19 @@ class Cast(Expression):
             or (is_type_obvious(self.expr) and self.expr.type.unify(self.type))
         ):
             return self.expr.format(fmt)
+        if (
+            fmt.fold_gcc_bool_bitwise
+            and self.type.is_int()
+            and not self.type.is_unsigned()
+            and self.type.get_size_bits() == 32
+        ):
+            inner_u = late_unwrap(self.expr)
+            if (
+                isinstance(inner_u, Cast)
+                and inner_u.type.is_int()
+                and inner_u.type.get_size_bits() in (8, 16)
+            ):
+                return self.expr.format(fmt)
         if fmt.skip_casts:
             return self.expr.format(fmt)
 

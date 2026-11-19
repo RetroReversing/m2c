@@ -1266,29 +1266,80 @@ class BinaryOp(Condition):
         if self.op in ("==", "!=") and isinstance(right_expr, Literal):
             right_expr = elide_literal_casts(as_type(right_expr, left_expr.type, True))
 
-        # Scale constant byte offsets on typed pointers under --valid-syntax so
-        # `s32 *p; p + 0x10` becomes `p + 4` instead of advancing by 0x40 bytes.
-        if (
-            fmt.valid_syntax
-            and self.is_byte_ptr_add
-            and self.op in ("+", "-")
-            and isinstance(right_expr, Literal)
-            and left_expr.type.is_pointer_or_array()
-        ):
-            target = left_expr.type.get_pointer_target()
-            target_size = target.get_size_bytes() if target is not None else None
-            if target_size is not None and target_size > 1:
-                if right_expr.value % target_size == 0:
-                    right_expr = Literal(
-                        right_expr.value // target_size,
-                        type=right_expr.type,
-                        elide_cast=right_expr.elide_cast,
+        # Scale byte offsets on typed pointers under --valid-syntax so
+        # `s32 *p; p + 0x10` becomes `p + 4` and `(idx * 6) + &sym_s16` stays byte-accurate.
+        if fmt.valid_syntax and self.is_byte_ptr_add and self.op in ("+", "-"):
+            ptr_e: Optional[Expression] = None
+            off_e: Optional[Expression] = None
+            swapped = False
+            if (
+                left_expr.type.is_pointer_or_array()
+                and not right_expr.type.is_pointer_or_array()
+            ):
+                ptr_e, off_e = left_expr, right_expr
+            elif (
+                self.op == "+"
+                and right_expr.type.is_pointer_or_array()
+                and not left_expr.type.is_pointer_or_array()
+            ):
+                ptr_e, off_e = right_expr, left_expr
+                swapped = True
+
+            if ptr_e is not None and off_e is not None:
+                target = (
+                    ptr_e.type.get_array()[0]
+                    if ptr_e.type.is_array()
+                    else ptr_e.type.get_pointer_target()
+                )
+                target_size = target.get_size_bytes() if target is not None else None
+                if target_size is not None and target_size > 1:
+                    assert target is not None
+                    ptr_t_str = (
+                        Type.ptr(target).format(fmt)
+                        if ptr_e.type.is_array()
+                        else ptr_e.type.format(fmt)
                     )
-                else:
-                    ptr_t_str = left_expr.type.format(fmt)
-                    lhs_str = left_expr.format(fmt)
-                    rhs_str = right_expr.format(fmt)
-                    return f"(({ptr_t_str})((unsigned char *){lhs_str} {self.op} {rhs_str}))"
+                    if isinstance(off_e, Literal):
+                        if off_e.value % target_size == 0:
+                            scaled_lit = Literal(
+                                off_e.value // target_size,
+                                type=off_e.type,
+                                elide_cast=off_e.elide_cast,
+                            )
+                            left_expr = ptr_e
+                            right_expr = scaled_lit
+                        else:
+                            lhs_str = ptr_e.format(fmt)
+                            rhs_str = off_e.format(fmt)
+                            if "[" in ptr_t_str or "(" in ptr_t_str:
+                                return f"((unsigned char *){lhs_str} {self.op} {rhs_str})"
+                            return f"(({ptr_t_str})((unsigned char *){lhs_str} {self.op} {rhs_str}))"
+                    else:
+                        off_uw = late_unwrap(off_e)
+                        if (
+                            isinstance(off_uw, BinaryOp)
+                            and off_uw.op == "*"
+                            and isinstance(late_unwrap(off_uw.right), Literal)
+                            and late_unwrap(off_uw.right).value == target_size
+                        ):
+                            left_expr = ptr_e
+                            right_expr = off_uw.left
+                        elif (
+                            isinstance(off_uw, BinaryOp)
+                            and off_uw.op == "*"
+                            and isinstance(late_unwrap(off_uw.left), Literal)
+                            and late_unwrap(off_uw.left).value == target_size
+                        ):
+                            left_expr = ptr_e
+                            right_expr = off_uw.right
+                        else:
+                            lhs_str = ptr_e.format(fmt)
+                            rhs_str = off_e.format(fmt)
+                            if swapped:
+                                pass
+                            if "[" in ptr_t_str or "(" in ptr_t_str:
+                                return f"((unsigned char *){lhs_str} {self.op} {rhs_str})"
+                            return f"(({ptr_t_str})((unsigned char *){lhs_str} {self.op} {rhs_str}))"
 
         # For commutative, left-associative operations, strip unnecessary parentheses.
         lhs = left_expr.format(fmt)
@@ -1430,8 +1481,59 @@ class Cast(Expression):
 
     def format(self, fmt: Formatter) -> str:
         if self.reinterpret and self.expr.type.is_float() != self.type.is_float():
-            # This shouldn't happen, but mark it in the output if it does.
             if fmt.valid_syntax:
+                inner_u = late_unwrap(self.expr)
+                t_bits = self.type.get_size_bits() or (
+                    32
+                    if (self.type.is_int() or self.type.is_pointer() or self.type.is_float())
+                    else 0
+                )
+                if self.type.is_float() and isinstance(inner_u, Literal):
+                    if t_bits == 32:
+                        fv = struct.unpack(">f", struct.pack(">I", inner_u.value & 0xFFFFFFFF))[0]
+                        if math.isfinite(fv):
+                            return Literal(
+                                inner_u.value & 0xFFFFFFFF, type=Type.f32()
+                            ).format(fmt)
+                    elif t_bits == 64:
+                        dv = struct.unpack(
+                            ">d", struct.pack(">Q", inner_u.value & 0xFFFFFFFFFFFFFFFF)
+                        )[0]
+                        if math.isfinite(dv):
+                            return Literal(
+                                inner_u.value & 0xFFFFFFFFFFFFFFFF, type=Type.f64()
+                            ).format(fmt)
+                inner_bits = inner_u.type.get_size_bits() or (
+                    32
+                    if (
+                        inner_u.type.is_int()
+                        or inner_u.type.is_pointer()
+                        or inner_u.type.is_float()
+                    )
+                    else 0
+                )
+                if t_bits in (32, 64) and inner_bits == t_bits:
+                    inner_s = self.expr.format(fmt)
+                    t_s = self.type.format(fmt)
+                    if isinstance(inner_u, StructAccess) and inner_s.startswith("M2C_FIELD("):
+                        sv = late_unwrap(inner_u.struct_var)
+                        return (
+                            f"M2C_FIELD({sv.format(fmt)}, "
+                            f"{Type.ptr(self.type).format(fmt)}, "
+                            f"{fmt.format_int(inner_u.offset)})"
+                        )
+                    if (
+                        isinstance(
+                            inner_u, (ArrayAccess, StructAccess, GlobalSymbol, LocalVar)
+                        )
+                        and not (
+                            isinstance(inner_u, GlobalSymbol)
+                            and inner_u.is_string_constant()
+                        )
+                        and "[" not in t_s
+                        and "(" not in t_s
+                    ):
+                        return f"(*({t_s} *) &({inner_s}))"
                 return f"M2C_BITWISE({self.type.format(fmt)}, {self.expr.format(fmt)})"
             return f"(bitwise {self.type.format(fmt)}) {self.expr.format(fmt)}"
         if self.reinterpret and (
@@ -2338,6 +2440,9 @@ class RegMeta:
     # it was part of a matched IR pattern but couldn't be elided at the time
     in_pattern: bool = False
 
+    # True if this register was consumed as the %hi base of a %lo(...) memory/addend ref
+    hi_consumed: bool = False
+
 
 RegExpression = Union[EvalOnceExpr, PlannedPhiExpr, NaivePhiExpr]
 
@@ -2783,6 +2888,12 @@ class InstrArgs:
             and isinstance(raw.addend, Macro)
             and raw.addend.macro_name in ("lo", "l")
         ):
+            base_meta = self.regs.get_meta(raw.base)
+            if base_meta is not None:
+                base_meta.is_read = True
+                base_meta.hi_consumed = True
+                if base_meta.inherited:
+                    self.regs.read_inherited.add(raw.base)
             hi_ref = parse_symbol_ref(raw.addend.argument)
             if hi_ref is not None and self._is_pure_hi_base(self.regs.get_raw(raw.base), hi_ref):
                 return hi_ref
@@ -3022,22 +3133,51 @@ def format_assignment(
                 fmt.valid_syntax
                 and source.is_byte_ptr_add
                 and source.op in ("+", "-")
-                and isinstance(rhs_uw, Literal)
                 and dest.type.is_pointer_or_array()
             ):
-                target = dest.type.get_pointer_target()
+                target = (
+                    dest.type.get_array()[0]
+                    if dest.type.is_array()
+                    else dest.type.get_pointer_target()
+                )
                 target_size = target.get_size_bytes() if target is not None else None
                 if target_size is not None and target_size > 1:
+                    assert target is not None
                     dest_str = dest.format(fmt)
-                    if rhs_uw.value % target_size == 0:
-                        scaled = Literal(
-                            rhs_uw.value // target_size,
-                            type=rhs_uw.type,
-                            elide_cast=rhs_uw.elide_cast,
-                        )
-                        return f"{dest_str} {source.op}= {format_expr(scaled, fmt)};"
-                    ptr_t_str = dest.type.format(fmt)
+                    ptr_t_str = (
+                        Type.ptr(target).format(fmt)
+                        if dest.type.is_array()
+                        else dest.type.format(fmt)
+                    )
+                    if isinstance(rhs_uw, Literal):
+                        if rhs_uw.value % target_size == 0:
+                            scaled = Literal(
+                                rhs_uw.value // target_size,
+                                type=rhs_uw.type,
+                                elide_cast=rhs_uw.elide_cast,
+                            )
+                            return f"{dest_str} {source.op}= {format_expr(scaled, fmt)};"
+                        rhs_str = format_expr(rhs_uw, fmt)
+                        if "[" in ptr_t_str or "(" in ptr_t_str:
+                            return f"{dest_str} = ((unsigned char *){dest_str} {source.op} {rhs_str});"
+                        return f"{dest_str} = ({ptr_t_str})((unsigned char *){dest_str} {source.op} {rhs_str});"
+                    if (
+                        isinstance(rhs_uw, BinaryOp)
+                        and rhs_uw.op == "*"
+                        and isinstance(late_unwrap(rhs_uw.right), Literal)
+                        and late_unwrap(rhs_uw.right).value == target_size
+                    ):
+                        return f"{dest_str} {source.op}= {format_expr(rhs_uw.left, fmt)};"
+                    if (
+                        isinstance(rhs_uw, BinaryOp)
+                        and rhs_uw.op == "*"
+                        and isinstance(late_unwrap(rhs_uw.left), Literal)
+                        and late_unwrap(rhs_uw.left).value == target_size
+                    ):
+                        return f"{dest_str} {source.op}= {format_expr(rhs_uw.right, fmt)};"
                     rhs_str = format_expr(rhs_uw, fmt)
+                    if "[" in ptr_t_str or "(" in ptr_t_str:
+                        return f"{dest_str} = ((unsigned char *){dest_str} {source.op} {rhs_str});"
                     return f"{dest_str} = ({ptr_t_str})((unsigned char *){dest_str} {source.op} {rhs_str});"
             return f"{dest.format(fmt)} {source.op}= {format_expr(rhs, fmt)};"
     return f"{dest.format(fmt)} = {format_expr(source, fmt)};"
@@ -4039,6 +4179,12 @@ class NodeState:
                 for source in instr_inputs.get(reg)
             ):
                 likely_regs[reg] = False
+            elif (
+                arch.arch == Target.ArchEnum.MIPS
+                and not fn_sig.params_known
+                and data.meta.hi_consumed
+            ):
+                likely_regs[reg] = False
             else:
                 likely_regs[reg] = True
 
@@ -4244,7 +4390,12 @@ def create_dominated_node_state(
         new_regs.global_set_with_meta(
             reg,
             data.value,
-            RegMeta(inherited=True, force=data.meta.force, initial=data.meta.initial),
+            RegMeta(
+                inherited=True,
+                force=data.meta.force,
+                initial=data.meta.initial,
+                hi_consumed=data.meta.hi_consumed,
+            ),
         )
 
     phi_regs = (

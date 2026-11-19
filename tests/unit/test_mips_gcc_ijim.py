@@ -720,6 +720,215 @@ glabel tern_or
         self.assertIn("?", out)
         self.assertNotIn("-((arg0 & 4)", out)
 
+    def test_wave39_typed_global_byte_offset_scaling(self) -> None:
+        asm = """
+glabel byte_scale_fn
+  sll $v0, $a0, 1
+  addu $v0, $v0, $a0
+  sll $v0, $v0, 1
+  lui $at, %hi(tbl_s16)
+  addiu $at, $at, %lo(tbl_s16)
+  addu $v0, $v0, $at
+  lb $v1, 2($v0)
+  sll $t0, $a1, 2
+  addu $t1, $a2, $t0
+  lw $t2, 0($t1)
+  addu $v0, $v1, $t2
+  addiu $a3, $zero, 1
+  sll $t3, $a1, 1
+  lui $at, %hi(tbl_s32)
+  addiu $at, $at, %lo(tbl_s32)
+  addu $t4, $at, $t3
+  jr $ra
+  sw $a3, 0($t4)
+"""
+        ctx = (
+            "typedef short s16;\n"
+            "typedef int s32;\n"
+            "extern s16 tbl_s16;\n"
+            "extern s32 tbl_s32;\n"
+            "s32 byte_scale_fn(s32, s32, s32 *);\n"
+        )
+        out = _run_m2c(
+            asm,
+            ["--target", "mips-gcc-c", "--valid-syntax", "--no-unk-inference", "--globals", "none"],
+            context=ctx,
+        )
+        self.assertIn("(unsigned char *)&tbl_s16", out)
+        self.assertRegex(out, r"\(s32 \*\)\(\(unsigned char \*\)&tbl_s32|\(\(s32 \*\)\(\(unsigned char \*\)&tbl_s32")
+        self.assertIn("arg2[arg1]", out)
+        self.assertNotIn("(arg1 * 4)", out)
+
+        asm_ptr = """
+glabel ptr_scale_ret
+  sll $t0, $a1, 2
+  jr $ra
+  addu $v0, $a0, $t0
+"""
+        ctx_ptr = "typedef int s32;\ns32 *ptr_scale_ret(s32 *, s32);\n"
+        out_ptr = _run_m2c(
+            asm_ptr,
+            ["--target", "mips-gcc-c", "--valid-syntax", "--no-unk-inference", "--globals", "none"],
+            context=ctx_ptr,
+        )
+        self.assertIn("&arg0[arg1]", out_ptr)
+        self.assertNotIn("(arg1 * 4)", out_ptr)
+
+    def test_wave39_f32_priority_lw_lwc1_and_sw_zero(self) -> None:
+        asm = """
+glabel pos_and_init
+  beqz $a1, .L_flt
+  nop
+  lw $v0, 0($a2)
+  sw $v0, 0($a0)
+  lw $v1, 4($a2)
+  sw $v1, 4($a0)
+  lw $v0, 8($a2)
+  sw $v0, 8($a0)
+  b .L_imm
+  nop
+.L_flt:
+  lwc1 $f0, 0($a2)
+  swc1 $f0, 0($a0)
+  lwc1 $f2, 4($a2)
+  swc1 $f2, 4($a0)
+  lwc1 $f0, 8($a2)
+  swc1 $f0, 8($a0)
+.L_imm:
+  beqz $a3, .L_zero
+  nop
+  lui $at, %hi(ro_two)
+  lwc1 $f4, %lo(ro_two)($at)
+  b .L_done
+  swc1 $f4, 0x10($a0)
+.L_zero:
+  sw $zero, 0x10($a0)
+.L_done:
+  jr $ra
+  nop
+
+.section .rodata
+glabel ro_two
+  .word 0x40000000
+"""
+        out = _run_m2c(
+            asm,
+            ["--target", "mips-gcc-c", "--valid-syntax", "--no-unk-inference", "--globals", "none", "--synth-structs"],
+        )
+        self.assertIn("f32 f_0x0;", out)
+        self.assertIn("f32 f_0x10;", out)
+        self.assertIn("2.0f", out)
+        self.assertNotIn("M2C_UNK32", out)
+        self.assertNotIn("0x40000000", out)
+
+    def test_wave39_indexed_struct_array_synth(self) -> None:
+        from m2c.main import _synthesize_structs_in_c
+
+        c_src = (
+            "s32 arr_fn(void *arg0, s32 arg1) {\n"
+            "    s8 a;\n"
+            "    s32 b;\n"
+            "    s32 temp_v0;\n"
+            "\n"
+            "    a = M2C_FIELD(((s32 *)((unsigned char *)&tbl_h + (arg1 * 6))), s8 *, 2);\n"
+            "    M2C_FIELD((arg0 + (arg1 * 0x14)), s32 *, 8) = (s32) a;\n"
+            "    temp_v0 = arg1 * 0x14;\n"
+            "    b = M2C_FIELD((arg0 + temp_v0), s32 *, 0xC);\n"
+            "    return b;\n"
+            "}\n"
+        )
+        out = _synthesize_structs_in_c(c_src, "arr_fn")
+        self.assertIn("typedef struct M2cAutoElem_arr_fn_tbl_h", out)
+        self.assertIn("typedef struct M2cAutoElem_arr_fn_arg0", out)
+        self.assertIn("M2cAutoElem_arr_fn_arg0 *arg0", out)
+        self.assertIn("[arg1].f_0x2", out)
+        self.assertIn("arg0[arg1].f_0x8 =", out)
+        self.assertIn("arg0[arg1].f_0xC", out)
+        self.assertNotIn("M2C_FIELD", out)
+
+    def test_wave39_hi_consumed_and_bitwise_lvalue_fold(self) -> None:
+        asm = """
+glabel hi_ret_and_lval
+  addiu $sp, $sp, -0x18
+  sw $ra, 0x14($sp)
+  lui $a1, 0x4004
+  jal callee_fn
+  lw $a0, %lo(g_arg)($a1)
+  lui $v0, %hi(g_flt_acc)
+  lwc1 $f0, %lo(g_flt_acc)($v0)
+  add.s $f0, $f0, $f12
+  swc1 $f0, %lo(g_flt_acc)($v0)
+  sll $v1, $a0, 2
+  lui $t0, %hi(g_word_tbl)
+  addiu $t0, $t0, %lo(g_word_tbl)
+  addu $v1, $v1, $t0
+  lwc1 $f2, 0($v1)
+  add.s $f0, $f0, $f2
+  lw $ra, 0x14($sp)
+  jr $ra
+  addiu $sp, $sp, 0x18
+"""
+        ctx = (
+            "typedef int s32;\n"
+            "typedef float f32;\n"
+            "extern s32 g_arg;\n"
+            "extern f32 g_flt_acc;\n"
+            "extern s32 g_word_tbl;\n"
+            "extern f32 hi_ret_and_lval(s32, f32);\n"
+        )
+        out = _run_m2c(
+            asm,
+            ["--target", "mips-gcc-c", "--valid-syntax", "--no-unk-inference", "--globals", "none"],
+            context=ctx,
+        )
+        self.assertIn("f32 hi_ret_and_lval(", out)
+        self.assertNotIn("0x40040000", out)
+        self.assertNotIn("M2C_BITWISE", out)
+        self.assertIn("(*(f32 *)", out)
+
+    def test_wave39_stacked_label_or_chain_collapse(self) -> None:
+        asm = """
+glabel or_chain_fn
+  beq $a0, $a1, .L_second
+  nop
+  b .L_body
+  nop
+.L_second:
+  beq $a2, $a3, .L_done
+  nop
+.L_body:
+  sw $zero, 0($a0)
+.L_done:
+  jr $ra
+  nop
+"""
+        out = _run_m2c(asm, ["--target", "mips-gcc-c", "--valid-syntax"])
+        self.assertNotIn("goto block_", out)
+        self.assertNotRegex(out, r"block_\d+:")
+        self.assertIn("||", out)
+
+    def test_wave39_same_val_early_return_and_fallthrough_goto(self) -> None:
+        asm = """
+glabel same_ret_fn
+  beqz $a0, .L_ret0
+  nop
+  bnez $a1, .L_ret1
+  nop
+  jal helper_void
+  nop
+.L_ret1:
+  jr $ra
+  li $v0, 1
+.L_ret0:
+  jr $ra
+  li $v0, 0
+"""
+        out = _run_m2c(asm, ["--target", "mips-gcc-c", "--valid-syntax"])
+        self.assertNotIn("goto", out)
+        self.assertNotIn("Duplicate return node", out)
+        self.assertEqual(out.count("return 1;"), 1, out)
+        self.assertIn("helper_void();", out)
+
 
 if __name__ == "__main__":
     unittest.main()

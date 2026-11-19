@@ -1,5 +1,5 @@
 from __future__ import annotations
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
 import struct
 from typing import (
@@ -497,7 +497,14 @@ def emit_node(context: Context, node: Node, body: Body) -> bool:
             emit_goto(context, node, body)
             return False
         else:
-            if _resolve_trivial_return_node(node) is None or not context.fmt.valid_syntax:
+            if (
+                not context.fmt.valid_syntax
+                or context.options.target.compiler != Target.CompilerEnum.GCC
+                or (
+                    _resolve_trivial_return_node(node) is None
+                    and bool(get_block_info(node).statements_to_write())
+                )
+            ):
                 body.add_comment(
                     f"Duplicate return node #{node.name()}. Try simplifying control flow for better match"
                 )
@@ -2167,6 +2174,504 @@ def _collapse_gcc_ftu_utf_ifs(
     body.statements = new_stmts
 
 
+def _prune_unused_goto_nodes(body: Body, context: Context) -> None:
+    """Prune any `goto_nodes` no longer targeted by any surviving `goto` statement."""
+    used_labels: Set[str] = set()
+
+    def _collect_gotos(b: Body) -> None:
+        for s in b.statements:
+            if (
+                isinstance(s, SimpleStatement)
+                and s.should_write()
+                and isinstance(s.contents, str)
+                and s.contents.startswith("goto ")
+                and s.contents.endswith(";")
+            ):
+                used_labels.add(s.contents[5:-1])
+            elif isinstance(s, IfElseStatement):
+                _collect_gotos(s.if_body)
+                if s.else_body is not None:
+                    _collect_gotos(s.else_body)
+            elif isinstance(s, (DoWhileLoop, SwitchStatement)):
+                _collect_gotos(s.body)
+
+    _collect_gotos(body)
+    context.goto_nodes = {
+        n for n in context.goto_nodes if label_for_node(context, n) in used_labels
+    }
+
+
+def _count_gotos(b: Body) -> Counter[str]:
+    counts: Counter[str] = Counter()
+    for s in b.statements:
+        if (
+            isinstance(s, SimpleStatement)
+            and s.should_write()
+            and isinstance(s.contents, str)
+            and s.contents.startswith("goto ")
+            and s.contents.endswith(";")
+        ):
+            counts[s.contents[5:-1]] += 1
+        elif isinstance(s, IfElseStatement):
+            counts.update(_count_gotos(s.if_body))
+            if s.else_body is not None:
+                counts.update(_count_gotos(s.else_body))
+        elif isinstance(s, (DoWhileLoop, SwitchStatement)):
+            counts.update(_count_gotos(s.body))
+    return counts
+
+
+def _has_live_label(b: Body, context: Context) -> bool:
+    for st in b.statements:
+        if isinstance(st, LabelStatement) and (
+            st.node in context.goto_nodes or st.node in context.case_nodes
+        ):
+            return True
+        if isinstance(st, IfElseStatement):
+            if _has_live_label(st.if_body, context):
+                return True
+            if st.else_body is not None and _has_live_label(st.else_body, context):
+                return True
+        elif isinstance(st, (DoWhileLoop, SwitchStatement)):
+            if _has_live_label(st.body, context):
+                return True
+    return False
+
+
+def _leading_goto_labels(b: Body, context: Context) -> Tuple[List[str], int]:
+    labels: List[str] = []
+    cut = 0
+    for idx, st in enumerate(b.statements):
+        if isinstance(st, LabelStatement):
+            if st.node in context.case_nodes:
+                return ([], 0)
+            if st.node in context.goto_nodes:
+                labels.append(label_for_node(context, st.node))
+            cut = idx + 1
+            continue
+        if not st.should_write():
+            continue
+        break
+    return (labels, cut)
+
+
+def _contains_comma_cond(cond: Expression) -> bool:
+    if isinstance(cond, CommaConditionExpr):
+        return True
+    if isinstance(cond, EvalOnceExpr):
+        return _contains_comma_cond(cond.wrapped_expr)
+    if isinstance(cond, UnaryOp):
+        return _contains_comma_cond(cond.expr)
+    if isinstance(cond, BinaryOp):
+        return _contains_comma_cond(cond.left) or _contains_comma_cond(cond.right)
+    return False
+
+
+def _combine_if_goto_results(
+    c: Condition, t_res: Union[bool, Condition], e_res: Union[bool, Condition]
+) -> Union[bool, Condition]:
+    if t_res is True and e_res is False:
+        return c
+    if t_res is False and e_res is True:
+        return c.negated()
+    if t_res is True and e_res is True:
+        return True
+    if t_res is False and e_res is False:
+        return False
+    if t_res is True and isinstance(e_res, Condition):
+        return join_conditions(c, "||", e_res)
+    if isinstance(t_res, Condition) and e_res is True:
+        return join_conditions(c.negated(), "||", t_res)
+    if t_res is False and isinstance(e_res, Condition):
+        return join_conditions(c.negated(), "&&", e_res)
+    if isinstance(t_res, Condition) and e_res is False:
+        return join_conditions(c, "&&", t_res)
+    assert isinstance(t_res, Condition) and isinstance(e_res, Condition)
+    return join_conditions(
+        join_conditions(c, "&&", t_res),
+        "||",
+        join_conditions(c.negated(), "&&", e_res),
+    )
+
+
+def _extract_goto_only_cond(
+    b: Body, target_labels: Set[str], context: Context
+) -> Union[None, bool, Condition]:
+    if _has_live_label(b, context):
+        return None
+    wr = [s for s in b.statements if s.should_write()]
+    if not wr:
+        return False
+    if len(wr) == 1:
+        s0 = wr[0]
+        if (
+            isinstance(s0, SimpleStatement)
+            and s0.is_jump
+            and isinstance(s0.contents, str)
+            and s0.contents.startswith("goto ")
+            and s0.contents.endswith(";")
+        ):
+            return True if s0.contents[5:-1] in target_labels else None
+        if isinstance(s0, IfElseStatement):
+            if _contains_comma_cond(s0.condition):
+                return None
+            t_res = _extract_goto_only_cond(s0.if_body, target_labels, context)
+            e_res = (
+                _extract_goto_only_cond(s0.else_body, target_labels, context)
+                if s0.else_body is not None
+                else False
+            )
+            if t_res is None or e_res is None:
+                return None
+            return _combine_if_goto_results(s0.condition, t_res, e_res)
+        return None
+
+    # Handle flat sequence `if (c1) goto L; if (c2) goto L; ...`
+    acc: Optional[Condition] = None
+    for st in wr[:-1]:
+        if (
+            not isinstance(st, IfElseStatement)
+            or st.else_body is not None
+            or _contains_comma_cond(st.condition)
+        ):
+            return None
+        r_st = _extract_goto_only_cond(st.if_body, target_labels, context)
+        if not isinstance(r_st, Condition) and r_st is not True:
+            return None
+        step_cond = st.condition if r_st is True else join_conditions(st.condition, "&&", r_st)
+        acc = step_cond if acc is None else join_conditions(acc, "||", step_cond)
+
+    tail_b = Body(b.print_node_comment, [wr[-1]])
+    tail_res = _extract_goto_only_cond(tail_b, target_labels, context)
+    if tail_res is None or tail_res is False:
+        return acc
+    if tail_res is True:
+        return True
+    assert acc is not None
+    return join_conditions(acc, "||", tail_res)
+
+
+def _collapse_stacked_label_or_ifs(body: Body, context: Context) -> None:
+    """Fold GCC `if (...) { ... goto L; } else { L: BODY }` trees into single `||` conditions."""
+    total_gotos = _count_gotos(body)
+
+    def _walk(b: Body) -> None:
+        for i, st in enumerate(b.statements):
+            if isinstance(st, IfElseStatement):
+                _walk(st.if_body)
+                if st.else_body is not None:
+                    _walk(st.else_body)
+                    if _contains_comma_cond(st.condition):
+                        continue
+                    # Form 1: else { L1: L2: BODY }
+                    lbls, cut = _leading_goto_labels(st.else_body, context)
+                    if (
+                        lbls
+                        and any(s.should_write() for s in st.else_body.statements[cut:])
+                    ):
+                        lset = set(lbls)
+                        in_counts = _count_gotos(st.if_body)
+                        if all(in_counts[l] == total_gotos[l] for l in lset):
+                            inner = _extract_goto_only_cond(st.if_body, lset, context)
+                            if isinstance(inner, Condition):
+                                b.statements[i] = IfElseStatement(
+                                    join_conditions(st.condition.negated(), "||", inner),
+                                    Body(
+                                        st.else_body.print_node_comment,
+                                        list(st.else_body.statements[cut:]),
+                                    ),
+                                    None,
+                                )
+                                for l in lset:
+                                    total_gotos[l] = 0
+                                continue
+                    # Form 2: else { if (c_else) { L1: L2: BODY } }
+                    if not _leading_goto_labels(st.else_body, context)[0]:
+                        inner_if = st.else_body.get_lone_if_statement()
+                        if (
+                            inner_if is not None
+                            and inner_if.else_body is None
+                            and not _contains_comma_cond(inner_if.condition)
+                        ):
+                            lbls2, cut2 = _leading_goto_labels(inner_if.if_body, context)
+                            if (
+                                lbls2
+                                and any(
+                                    s.should_write()
+                                    for s in inner_if.if_body.statements[cut2:]
+                                )
+                            ):
+                                lset2 = set(lbls2)
+                                in_counts = _count_gotos(st.if_body)
+                                if all(in_counts[l] == total_gotos[l] for l in lset2):
+                                    inner = _extract_goto_only_cond(
+                                        st.if_body, lset2, context
+                                    )
+                                    if isinstance(inner, Condition):
+                                        new_cond = join_conditions(
+                                            join_conditions(st.condition, "&&", inner),
+                                            "||",
+                                            join_conditions(
+                                                st.condition.negated(),
+                                                "&&",
+                                                inner_if.condition,
+                                            ),
+                                        )
+                                        b.statements[i] = IfElseStatement(
+                                            new_cond,
+                                            Body(
+                                                inner_if.if_body.print_node_comment,
+                                                list(inner_if.if_body.statements[cut2:]),
+                                            ),
+                                            None,
+                                        )
+                                        for l in lset2:
+                                            total_gotos[l] = 0
+                                        continue
+                    # Form 3: symmetric if { L1: BODY } else { gotos to L }
+                    lbls3, cut3 = _leading_goto_labels(st.if_body, context)
+                    if (
+                        lbls3
+                        and any(s.should_write() for s in st.if_body.statements[cut3:])
+                    ):
+                        lset3 = set(lbls3)
+                        in_counts = _count_gotos(st.else_body)
+                        if all(in_counts[l] == total_gotos[l] for l in lset3):
+                            inner = _extract_goto_only_cond(st.else_body, lset3, context)
+                            if isinstance(inner, Condition):
+                                b.statements[i] = IfElseStatement(
+                                    join_conditions(st.condition, "||", inner),
+                                    Body(
+                                        st.if_body.print_node_comment,
+                                        list(st.if_body.statements[cut3:]),
+                                    ),
+                                    None,
+                                )
+                                for l in lset3:
+                                    total_gotos[l] = 0
+                                continue
+            elif isinstance(st, (DoWhileLoop, SwitchStatement)):
+                _walk(st.body)
+
+        # Form 4: adjacent `if (c1) { ...goto L; } if (c2) { L: BODY }` -> `if ((c1 && inner) || c2) { BODY }`
+        changed4 = True
+        while changed4:
+            changed4 = False
+            wr_idxs = [k for k, s in enumerate(b.statements) if s.should_write()]
+            for pos in range(len(wr_idxs) - 1):
+                i0 = wr_idxs[pos]
+                i1 = wr_idxs[pos + 1]
+                st0 = b.statements[i0]
+                st1 = b.statements[i1]
+                if (
+                    not isinstance(st0, IfElseStatement)
+                    or st0.else_body is not None
+                    or _contains_comma_cond(st0.condition)
+                    or not isinstance(st1, IfElseStatement)
+                    or _contains_comma_cond(st1.condition)
+                ):
+                    continue
+                lbls4, cut4 = _leading_goto_labels(st1.if_body, context)
+                if not lbls4 or not any(
+                    s.should_write() for s in st1.if_body.statements[cut4:]
+                ):
+                    continue
+                lset4 = set(lbls4)
+                in_counts4 = _count_gotos(st0.if_body)
+                if not all(in_counts4[l] == total_gotos[l] for l in lset4):
+                    continue
+                inner4 = _extract_goto_only_cond(st0.if_body, lset4, context)
+                if inner4 is None or inner4 is False:
+                    continue
+                cond0 = (
+                    st0.condition
+                    if inner4 is True
+                    else join_conditions(st0.condition, "&&", inner4)
+                )
+                new_if = IfElseStatement(
+                    join_conditions(cond0, "||", st1.condition),
+                    Body(st1.if_body.print_node_comment, list(st1.if_body.statements[cut4:])),
+                    st1.else_body,
+                )
+                b.statements = b.statements[:i0] + [new_if] + b.statements[i1 + 1 :]
+                for l in lset4:
+                    total_gotos[l] = 0
+                changed4 = True
+                break
+
+    _walk(body)
+    _prune_unused_goto_nodes(body, context)
+
+
+def _elide_fallthrough_gotos(body: Body, context: Context) -> None:
+    """Strip redundant trailing `goto L;` at the end of an if/else branch when `L:` immediately follows."""
+
+    def _strip_tail_goto(sub: Body, lbl: str) -> None:
+        for idx in range(len(sub.statements) - 1, -1, -1):
+            st = sub.statements[idx]
+            if not st.should_write():
+                continue
+            if (
+                isinstance(st, SimpleStatement)
+                and st.is_jump
+                and not st.comments
+                and st.contents == f"goto {lbl};"
+            ):
+                st.clear()
+            elif isinstance(st, IfElseStatement):
+                _strip_tail_goto(st.if_body, lbl)
+                if st.else_body is not None:
+                    _strip_tail_goto(st.else_body, lbl)
+            break
+
+    def _walk(b: Body) -> None:
+        wr_idxs = [i for i, s in enumerate(b.statements) if s.should_write()]
+        for pos, idx in enumerate(wr_idxs):
+            st = b.statements[idx]
+            if isinstance(st, IfElseStatement):
+                _walk(st.if_body)
+                if st.else_body is not None:
+                    _walk(st.else_body)
+                if pos + 1 < len(wr_idxs):
+                    nxt = b.statements[wr_idxs[pos + 1]]
+                    if isinstance(nxt, LabelStatement) and nxt.node in context.goto_nodes:
+                        lbl = label_for_node(context, nxt.node)
+                        _strip_tail_goto(st.if_body, lbl)
+                        if st.else_body is not None:
+                            _strip_tail_goto(st.else_body, lbl)
+            elif isinstance(st, (DoWhileLoop, SwitchStatement)):
+                _walk(st.body)
+
+    _walk(body)
+    _prune_unused_goto_nodes(body, context)
+
+
+def _collapse_phi_return_pairs(body: Body, context: Context) -> None:
+    """Fold `phi_var = rhs; return phi_var;` into `return rhs;`."""
+
+    def _walk(b: Body) -> None:
+        for s in b.statements:
+            if isinstance(s, IfElseStatement):
+                _walk(s.if_body)
+                if s.else_body is not None:
+                    _walk(s.else_body)
+            elif isinstance(s, (DoWhileLoop, SwitchStatement)):
+                _walk(s.body)
+
+        wr_idxs = [i for i, s in enumerate(b.statements) if s.should_write()]
+        to_clear: Set[int] = set()
+        for pos in range(len(wr_idxs) - 1):
+            i0 = wr_idxs[pos]
+            i1 = wr_idxs[pos + 1]
+            s0 = b.statements[i0]
+            s1 = b.statements[i1]
+            if (
+                not isinstance(s0, SimpleStatement)
+                or s0.comments
+                or s0.contents is None
+                or not isinstance(s1, SimpleStatement)
+                or s1.comments
+                or not s1.is_jump
+                or not isinstance(s1.contents, str)
+            ):
+                continue
+            dest_name: Optional[str] = None
+            rhs_expr: Optional[Expression] = None
+            if isinstance(s0.contents, SetNaivePhiStmt):
+                dest_name = s0.contents.phi.format(context.fmt)
+                rhs_expr = s0.contents.expr
+            elif isinstance(s0.contents, StoreStmt) and isinstance(
+                s0.contents.dest, PlannedPhiExpr
+            ):
+                dest_name = s0.contents.dest.format(context.fmt)
+                rhs_expr = s0.contents.source
+            elif (
+                isinstance(s0.contents, EvalOnceStmt)
+                and not (s0.contents.expr.emit_exactly_once and not s0.contents.expr.is_used)
+                and s0.contents.expr.var.is_emitted
+            ):
+                dest_name = s0.contents.expr.var.format(context.fmt)
+                rhs_expr = s0.contents.expr.wrapped_expr
+            if dest_name is None or rhs_expr is None:
+                continue
+            if s1.contents == f"return {dest_name};":
+                ret_s = format_expr(rhs_expr, context.fmt)
+                s1.contents = f"return {ret_s};"
+                to_clear.add(i0)
+        for idx in to_clear:
+            s_c = b.statements[idx]
+            if isinstance(s_c, SimpleStatement):
+                s_c.clear()
+
+    _walk(body)
+
+
+def _collapse_same_val_early_returns(body: Body, context: Context) -> None:
+    """Fold `if (cond) { return X; } S; return X;` into `if (!cond) { S; } return X;`."""
+
+    def _walk(b: Body) -> None:
+        for s in b.statements:
+            if isinstance(s, IfElseStatement):
+                _walk(s.if_body)
+                if s.else_body is not None:
+                    _walk(s.else_body)
+            elif isinstance(s, (DoWhileLoop, SwitchStatement)):
+                _walk(s.body)
+
+        changed = True
+        while changed:
+            changed = False
+            wr_idxs = [i for i, s in enumerate(b.statements) if s.should_write()]
+            if len(wr_idxs) < 3:
+                break
+            last_idx = wr_idxs[-1]
+            last_st = b.statements[last_idx]
+            if (
+                not isinstance(last_st, SimpleStatement)
+                or not last_st.is_jump
+                or last_st.comments
+                or not isinstance(last_st.contents, str)
+                or not last_st.contents.startswith("return")
+            ):
+                break
+            for pos in range(len(wr_idxs) - 2, -1, -1):
+                cur_idx = wr_idxs[pos]
+                st = b.statements[cur_idx]
+                if isinstance(st, LabelStatement):
+                    break
+                if (
+                    isinstance(st, IfElseStatement)
+                    and st.else_body is None
+                    and pos < len(wr_idxs) - 2
+                    and not _contains_comma_cond(st.condition)
+                    and not _has_live_label(st.if_body, context)
+                ):
+                    if_wr = [s for s in st.if_body.statements if s.should_write()]
+                    if (
+                        len(if_wr) == 1
+                        and isinstance(if_wr[0], SimpleStatement)
+                        and if_wr[0].is_jump
+                        and not if_wr[0].comments
+                        and if_wr[0].contents == last_st.contents
+                    ):
+                        mid_stmts = b.statements[cur_idx + 1 : last_idx]
+                        mid_body = Body(st.if_body.print_node_comment, list(mid_stmts))
+                        if not _has_live_label(mid_body, context):
+                            b.statements = (
+                                b.statements[:cur_idx]
+                                + [
+                                    IfElseStatement(
+                                        st.condition.negated(), mid_body, None
+                                    )
+                                ]
+                                + b.statements[last_idx:]
+                            )
+                            changed = True
+                            break
+
+    _walk(body)
+
+
 def _collapse_assign_goto_returns(body: Body, context: Context) -> None:
     """Fold `phi_var = rhs; goto block_ret;` into `return rhs;` when block_ret only returns `phi_var`."""
     ret_var_by_label: Dict[str, Tuple[int, Optional[Cast]]] = {}
@@ -2262,29 +2767,7 @@ def _collapse_assign_goto_returns(body: Body, context: Context) -> None:
         b.statements = out
 
     _walk(body)
-
-    # Prune any goto_nodes no longer targeted by any surviving goto statement
-    used_labels: Set[str] = set()
-
-    def _collect_gotos(b: Body) -> None:
-        for s in b.statements:
-            if (
-                isinstance(s, SimpleStatement)
-                and s.should_write()
-                and isinstance(s.contents, str)
-                and s.contents.startswith("goto ")
-                and s.contents.endswith(";")
-            ):
-                used_labels.add(s.contents[5:-1])
-            elif isinstance(s, IfElseStatement):
-                _collect_gotos(s.if_body)
-                if s.else_body is not None:
-                    _collect_gotos(s.else_body)
-            elif isinstance(s, (DoWhileLoop, SwitchStatement)):
-                _collect_gotos(s.body)
-
-    _collect_gotos(body)
-    context.goto_nodes = {n for n in context.goto_nodes if label_for_node(context, n) in used_labels}
+    _prune_unused_goto_nodes(body, context)
 
 
 def build_body(context: Context, options: Options) -> Body:
@@ -2299,6 +2782,10 @@ def build_body(context: Context, options: Options) -> Body:
         if options.valid_syntax and options.target.compiler == Target.CompilerEnum.GCC:
             _collapse_gcc_ftu_utf_ifs(body, context)
             _collapse_assign_goto_returns(body, context)
+            _collapse_stacked_label_or_ifs(body, context)
+            _elide_fallthrough_gotos(body, context)
+            _collapse_phi_return_pairs(body, context)
+            _collapse_same_val_early_returns(body, context)
     else:
         body = Body(print_node_comment=context.options.debug)
         if options.ifs and not is_reducible:

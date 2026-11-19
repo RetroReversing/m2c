@@ -431,6 +431,14 @@ def handle_addi(
     imm: Expression,
     args: InstrArgs,
 ) -> Expression:
+    if (
+        args.count() >= 3
+        and isinstance(args.raw_arg(2), Macro)
+        and args.raw_arg(2).macro_name in ("lo", "l")
+    ):
+        base_meta = args.regs.get_meta(source_reg)
+        if base_meta is not None:
+            base_meta.hi_consumed = True
     if imm == Literal(0):
         return source
 
@@ -567,7 +575,7 @@ def add_imm(
             op="+",
             right=as_intish(imm),
             type=Type.ptr(),
-            is_byte_ptr_add=isinstance(imm, Literal),
+            is_byte_ptr_add=True,
         )
     elif isinstance(source, Literal) and isinstance(imm, Literal):
         return Literal(source.value + imm.value)
@@ -578,7 +586,7 @@ def add_imm(
             op="+",
             right=as_intptr(imm),
             type=Type.intptr(),
-            is_byte_ptr_add=isinstance(imm, Literal),
+            is_byte_ptr_add=True,
         )
 
 
@@ -1515,13 +1523,12 @@ def handle_add_real(
     elif rhs.type.is_pointer_or_array():
         type = Type.ptr()
 
-    is_byte_ptr_lit = isinstance(rhs, Literal) and lhs.type.is_pointer_or_array()
     expr = BinaryOp(
         left=as_intptr(lhs),
         op="+",
         right=as_intptr(rhs),
         type=type,
-        is_byte_ptr_add=is_byte_ptr_lit,
+        is_byte_ptr_add=True,
     )
     folded_expr = fold_mul_chains(expr)
     if isinstance(folded_expr, BinaryOp):

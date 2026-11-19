@@ -1674,7 +1674,12 @@ class MipsArch(Arch):
             )
             inputs = [args[0]]
             outputs = [args[1]]
-            eval_fn = lambda s, a: s.set_reg(a.reg_ref(1), a.reg(0))
+            eval_fn = lambda s, a: s.set_reg(
+                a.reg_ref(1),
+                as_type(a.reg(0), Type.reg32(likely_float=True), True)
+                if s.stack_info.global_info.target.platform != Target.PlatformEnum.MIPSEE
+                else a.reg(0),
+            )
         elif mnemonic in cls.instrs_destination_first:
             assert isinstance(args[0], Register)
             outputs = [args[0]]

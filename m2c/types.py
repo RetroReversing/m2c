@@ -314,6 +314,16 @@ class Type:
         kind = x.kind & y.kind
         likely_kind = x.likely_kind & y.likely_kind
         size_bits = x.size_bits if x.size_bits is not None else y.size_bits
+        if (
+            likely_kind == 0
+            and (kind & TypeData.K_FLOAT) != 0
+            and size_bits in (32, 64)
+            and (
+                (x.likely_kind == TypeData.K_FLOAT and (y.likely_kind & TypeData.K_INTPTR) != 0)
+                or (y.likely_kind == TypeData.K_FLOAT and (x.likely_kind & TypeData.K_INTPTR) != 0)
+            )
+        ):
+            likely_kind = TypeData.K_FLOAT
         ptr_to = x.ptr_to if x.ptr_to is not None else y.ptr_to
         fn_sig = x.fn_sig if x.fn_sig is not None else y.fn_sig
         array_dim = x.array_dim if x.array_dim is not None else y.array_dim

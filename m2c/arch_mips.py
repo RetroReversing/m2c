@@ -12,7 +12,7 @@ from typing import (
 
 from .error import DecompFailure
 from .options import Target
-from .asm_file import Label
+from .asm_file import AsmData, Label
 from .asm_instruction import (
     Argument,
     AsmAddressMode,
@@ -21,6 +21,7 @@ from .asm_instruction import (
     AsmLiteral,
     AsmState,
     JumpTarget,
+    Macro,
     Register,
     get_jump_target,
 )
@@ -427,6 +428,289 @@ class FtuPattern(SimpleAsmPattern):
         else:
             new_instr = AsmInstruction("cvt.u.d.fictive", args)
         return Replacement([new_instr], len(m.body))
+
+
+def _extract_hi_rodata_bytes(
+    hi_ins: Instruction, lo_ins: Instruction, asm_data: AsmData, n_bytes: int
+) -> Optional[bytes]:
+    """Return raw `.rodata` bytes referenced by `lui rX, %hi(sym)` + `l* $f, %lo(sym)(rX)`."""
+    if len(hi_ins.args) != 2 or len(lo_ins.args) != 2:
+        return None
+    hi_arg = hi_ins.args[1]
+    lo_arg = lo_ins.args[1]
+    if not (
+        isinstance(hi_arg, Macro)
+        and hi_arg.macro_name == "hi"
+        and isinstance(hi_arg.argument, AsmGlobalSymbol)
+        and isinstance(lo_arg, AsmAddressMode)
+        and isinstance(lo_arg.addend, Macro)
+        and lo_arg.addend.macro_name == "lo"
+        and isinstance(lo_arg.addend.argument, AsmGlobalSymbol)
+        and hi_arg.argument.symbol_name == lo_arg.addend.argument.symbol_name
+    ):
+        return None
+    ent = asm_data.values.get(hi_arg.argument.symbol_name)
+    if ent is None:
+        return None
+    raw = ent.data_at_offset(0, n_bytes)
+    return raw if isinstance(raw, bytes) else None
+
+
+class GccUtfDoublePattern(AsmPattern):
+    """Collapse GCC 2.95 `(double)(u32)x` (bgez + 4294967296.0 .rodata/li.d)."""
+
+    pat_nop = make_pattern(
+        "mtc1 $r, $o",
+        "cvt.d.w $o, $o",
+        "bgez $r, .A",
+        "nop",
+        "lui $at, %hi(_)",
+        "ldc1 $t, %lo(_)($at)",
+        "add.d $o, $o, $t",
+        ".A:",
+    )
+    pat_hoist = make_pattern(
+        "mtc1 $r, $o",
+        "cvt.d.w $o, $o",
+        "bgez $r, .A",
+        "*",
+        "lui $at, %hi(_)",
+        "ldc1 $t, %lo(_)($at)",
+        "add.d $o, $o, $t",
+        ".A:",
+    )
+    pat_lid = make_pattern(
+        "mtc1 $r, $o",
+        "cvt.d.w $o, $o",
+        "bgez $r, .A",
+        "nop?",
+        "li.d $t, _",
+        "add.d $o, $o, $t",
+        ".A:",
+    )
+    pat_bgezl_f32 = make_pattern(
+        "mtc1 $r, $o",
+        "cvt.d.w $o, $o",
+        "bgezl $r, .A",
+        "cvt.s.d $o, $o",
+        "lui $at, %hi(_)",
+        "ldc1 $t, %lo(_)($at)",
+        "add.d $o, $o, $t",
+        "cvt.s.d $o, $o",
+        ".A:",
+    )
+
+    def match(self, matcher: AsmMatcher) -> Optional[Replacement]:
+        ds_item: Optional[Instruction] = None
+        to_f32 = False
+        m = matcher.try_match(self.pat_bgezl_f32)
+        if m is not None:
+            hi_i, lo_i = m.body[4], m.body[5]
+            if isinstance(hi_i, Instruction) and isinstance(lo_i, Instruction) and _extract_hi_rodata_bytes(hi_i, lo_i, m.asm_data, 8) == b"\x41\xf0\x00\x00\x00\x00\x00\x00":
+                to_f32 = True
+            else:
+                m = None
+
+        if m is None:
+            m = matcher.try_match(self.pat_nop)
+            if m is not None:
+                hi_i, lo_i = m.body[4], m.body[5]
+                assert isinstance(hi_i, Instruction) and isinstance(lo_i, Instruction)
+                if _extract_hi_rodata_bytes(hi_i, lo_i, m.asm_data, 8) != b"\x41\xf0\x00\x00\x00\x00\x00\x00":
+                    m = None
+
+        if m is None:
+            m = matcher.try_match(self.pat_hoist)
+            if m is not None:
+                ds_cand = m.wildcard_items[0]
+                hi_i, lo_i = m.body[4], m.body[5]
+                o_reg = m.regs["o"]
+                t_reg = m.regs["t"]
+                bad_regs = {o_reg, other_f64_reg(o_reg), t_reg, other_f64_reg(t_reg)}
+                if (
+                    not isinstance(ds_cand, Instruction)
+                    or ds_cand.has_delay_slot
+                    or ds_cand.jump_target is not None
+                    or ds_cand.function_target is not None
+                    or ds_cand.is_return
+                    or any(r in bad_regs for r in ds_cand.outputs + ds_cand.inputs)
+                    or not isinstance(hi_i, Instruction)
+                    or not isinstance(lo_i, Instruction)
+                    or _extract_hi_rodata_bytes(hi_i, lo_i, m.asm_data, 8) != b"\x41\xf0\x00\x00\x00\x00\x00\x00"
+                ):
+                    m = None
+                else:
+                    ds_item = ds_cand
+
+        if m is None:
+            m = matcher.try_match(self.pat_lid)
+            if m is not None:
+                li_ins = m.body[-3]
+                assert isinstance(li_ins, Instruction)
+                val_arg = li_ins.args[1]
+                lit_ok = False
+                if isinstance(val_arg, AsmLiteral) and abs(float(val_arg.value) - 4294967296.0) < 1.0:
+                    lit_ok = True
+                elif isinstance(val_arg, AsmGlobalSymbol):
+                    try:
+                        lit_ok = abs(float(val_arg.symbol_name) - 4294967296.0) < 1.0
+                    except ValueError:
+                        lit_ok = False
+                if not lit_ok:
+                    m = None
+
+        if m is None:
+            return None
+
+        r_reg = m.regs["r"]
+        o_reg = m.regs["o"]
+        cvt_op = "cvt.s.u.fictive" if to_f32 else "cvt.d.u.fictive"
+        repl_insns = [
+            AsmInstruction("mtc1", [r_reg, o_reg]),
+            AsmInstruction(cvt_op, [o_reg, o_reg]),
+        ]
+        if ds_item is not None:
+            repl_insns.append(ds_item)
+        return Replacement(repl_insns, len(m.body) - 1)
+
+
+class GccFtuSinglePattern(AsmPattern):
+    """Collapse GCC 2.95 inline `(u32)(f32)x` (2147483648.0f compare + bc1tl + 0x80000000)."""
+
+    pat1 = make_pattern(
+        "lui $at, %hi(_)",
+        "lwc1 $t, %lo(_)($at)",
+        "c.le.s $t, $x",
+        "nop?",
+        "bc1tl .A",
+        "sub.s $x, $x, $t",
+        "trunc.w.s $f, $x",
+        "mfc1 $o, $f",
+        "b .B",
+        "nop",
+        ".A:",
+        "trunc.w.s $f, $x",
+        "mfc1 $o, $f",
+        "li $v, 0x80000000",
+        "or $o, $o, $v",
+        ".B:",
+    )
+    pat_j_pair = make_pattern(
+        "lui $at, %hi(_)",
+        "lwc1 $t, %lo(_)($at)",
+        "c.le.s $t, $x",
+        "nop?",
+        "bc1tl .A",
+        "sub.s $x, $x, $t",
+        "trunc.w.s $f, $x",
+        "mfc1 $o, $f",
+        "j .B",
+        "*",
+        ".A:",
+        "trunc.w.s $f, $x",
+        "mfc1 $o, $f",
+        "li $v, 0x80000000",
+        "or $o, $o, $v",
+        "*",
+        ".B:",
+    )
+    pat_ret_tail = make_pattern(
+        "lui $at, %hi(_)",
+        "lwc1 $t, %lo(_)($at)",
+        "c.le.s $t, $x",
+        "nop?",
+        "bc1tl .A",
+        "sub.s $x, $x, $t",
+        "trunc.w.s $f, $x",
+        "mfc1 $o, $f",
+        "jr $ra",
+        "*",
+        ".A:",
+        "trunc.w.s $f, $x",
+        "mfc1 $o, $f",
+        "li $v, 0x80000000",
+        "or $o, $o, $v",
+        "*",
+        "jr $ra",
+        "nop",
+    )
+    pat_ret_bare = make_pattern(
+        "lui $at, %hi(_)",
+        "lwc1 $t, %lo(_)($at)",
+        "c.le.s $t, $x",
+        "nop?",
+        "bc1tl .A",
+        "sub.s $x, $x, $t",
+        "trunc.w.s $f, $x",
+        "mfc1 $o, $f",
+        "jr $ra",
+        "nop",
+        ".A:",
+        "trunc.w.s $f, $x",
+        "mfc1 $o, $f",
+        "li $v, 0x80000000",
+        "or $o, $o, $v",
+        "jr $ra",
+        "nop",
+    )
+
+    def match(self, matcher: AsmMatcher) -> Optional[Replacement]:
+        tail_ins: Optional[Instruction] = None
+        is_ret = False
+        consume_delta = -1
+
+        m = matcher.try_match(self.pat1)
+        if m is None:
+            m = matcher.try_match(self.pat_j_pair)
+            if m is not None:
+                ds1, ds2 = m.wildcard_items
+                if (
+                    isinstance(ds1, Instruction)
+                    and isinstance(ds2, Instruction)
+                    and not ds1.has_delay_slot
+                    and str(ds1) == str(ds2)
+                ):
+                    tail_ins = ds1
+                else:
+                    m = None
+        if m is None:
+            m = matcher.try_match(self.pat_ret_bare)
+            if m is not None:
+                is_ret = True
+                consume_delta = 0
+        if m is None:
+            m = matcher.try_match(self.pat_ret_tail)
+            if m is not None:
+                ds1, ds2 = m.wildcard_items
+                if (
+                    isinstance(ds1, Instruction)
+                    and isinstance(ds2, Instruction)
+                    and not ds1.has_delay_slot
+                    and str(ds1) == str(ds2)
+                ):
+                    tail_ins = ds1
+                    is_ret = True
+                    consume_delta = 0
+                else:
+                    m = None
+        if m is None:
+            return None
+
+        hi_i, lo_i = m.body[0], m.body[1]
+        if not isinstance(hi_i, Instruction) or not isinstance(lo_i, Instruction):
+            return None
+        if _extract_hi_rodata_bytes(hi_i, lo_i, m.asm_data, 4) != b"\x4f\x00\x00\x00":
+            return None
+        if m.regs["x"] == m.regs["t"] or m.regs["o"] == m.regs["v"]:
+            return None
+
+        repl = [AsmInstruction("cvt.u.s.fictive", [m.regs["o"], m.regs["x"]])]
+        if tail_ins is not None:
+            repl.append(tail_ins)
+        if is_ret:
+            repl.append(AsmInstruction("jr", [Register("ra")]))
+            repl.append(AsmInstruction("nop", []))
+        return Replacement(repl, len(m.body) + consume_delta)
 
 
 class Mips1DoubleLoadStorePattern(AsmPattern):
@@ -1361,6 +1645,8 @@ class MipsArch(Arch):
         ModP2Pattern2(),
         UtfPattern(),
         FtuPattern(),
+        GccUtfDoublePattern(),
+        GccFtuSinglePattern(),
         Mips1DoubleLoadStorePattern(),
         GccSqrtPatternJal(),
         GccSqrtPatternJalr(),
@@ -1621,6 +1907,7 @@ class MipsArch(Arch):
         "cvt.w.d": lambda a: handle_convert(a.dreg(1), Type.s32(), Type.f64()),
         "cvt.w.s": lambda a: handle_convert(a.reg(1), Type.s32(), Type.f32()),
         "cvt.s.u.fictive": lambda a: handle_convert(a.reg(1), Type.f32(), Type.u32()),
+        "cvt.d.u.fictive": lambda a: handle_convert(a.reg(1), Type.f64(), Type.u32()),
         "cvt.u.d.fictive": lambda a: handle_convert(a.dreg(1), Type.u32(), Type.f64()),
         "cvt.u.s.fictive": lambda a: handle_convert(a.reg(1), Type.u32(), Type.f32()),
         "trunc.w.s": lambda a: handle_convert(a.reg(1), Type.s32(), Type.f32()),

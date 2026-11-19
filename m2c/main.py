@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Union
 
 from .c_types import build_typemap, dump_typemap
+from .compiler_detect import detect_mips_compiler
 from .error import DecompFailure
 from .flow_graph import FlowGraph, build_flowgraph
 from .if_statements import get_function_text
@@ -191,6 +192,15 @@ def run(options: Options) -> int:
                     print(f"Function {index_or_name} not found.", file=sys.stderr)
                     return 1
                 functions.append(function)
+
+    if options.detect_compiler and options.target.arch == Target.ArchEnum.MIPS:
+        det = detect_mips_compiler(functions)
+        options.target.compiler = det.compiler
+        sig_str = ",".join(det.signals) or "default"
+        print(
+            f"/* m2c detected compiler: {det.profile} "
+            f"(target=mips-{det.compiler.value}-c, confidence={det.confidence}, signals={sig_str}) */"
+        )
 
     fmt = options.formatter()
     function_names = set(all_functions.keys())
@@ -614,6 +624,13 @@ def parse_flags(flags: List[str]) -> Options:
         "If language is not provided, it defaults to c++ for mwcc, otherwise c.",
     )
     group.add_argument(
+        "--detect-compiler",
+        dest="detect_compiler",
+        action="store_true",
+        default=False,
+        help="Automatically fingerprint the MIPS compiler family (gcc295, ido53, kmc_asn64, hand_asm) from input assembly and select matching target rules.",
+    )
+    group.add_argument(
         "--passes",
         "-P",
         dest="passes",
@@ -812,6 +829,7 @@ def parse_flags(flags: List[str]) -> Options:
         backwards_bss=args.backwards_bss,
         disable_gc=args.disable_gc,
         union_field_overrides=union_field_overrides,
+        detect_compiler=args.detect_compiler,
     )
 
 

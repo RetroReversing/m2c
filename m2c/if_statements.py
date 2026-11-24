@@ -1196,6 +1196,23 @@ def build_switch_statement(
         switch_body.add_statement(SimpleStatement("break;", is_jump=True))
         context.case_nodes[end] = remaining_labels
 
+    # Move any case labels targeting already-emitted non-end nodes inside this switch
+    # instead of allowing LabelStatement on an earlier node outside the switch to print them.
+    deferred_cases: Dict[Node, List[Tuple[SwitchIndex, str]]] = {}
+    for cn in dict.fromkeys(case_nodes):
+        if cn is end or cn not in context.emitted_nodes:
+            continue
+        rem: List[Tuple[SwitchIndex, str]] = []
+        mine: List[Tuple[SwitchIndex, str]] = []
+        for idx, clbl in context.case_nodes[cn]:
+            if idx == switch_index:
+                mine.append((idx, clbl))
+            else:
+                rem.append((idx, clbl))
+        if mine:
+            context.case_nodes[cn] = rem
+            deferred_cases[cn] = mine
+
     # Order case blocks by their position in the asm, not by their order in the jump table
     # (but use the order in the jump table to break ties)
     sorted_cases = sorted(
@@ -1208,7 +1225,16 @@ def build_switch_statement(
     try:
         for case, next_case in zip(sorted_cases, next_sorted_cases):
             if case in context.emitted_nodes or case is end:
-                pass
+                if case is not end and case in deferred_cases:
+                    for _, clbl in deferred_cases[case]:
+                        comments = [lambda fmt: switch_index.to_comment(fmt)]
+                        switch_body.add_statement(
+                            SimpleStatement(f"{clbl}:", comments=comments, indent=-1)
+                        )
+                    if isinstance(case, ReturnNode) and not case.block.is_safeguard and not get_block_info(case).statements_to_write():
+                        emit_return(context, case, switch_body)
+                    else:
+                        emit_goto(context, case, switch_body)
             elif (
                 next_case is not None
                 and next_case not in context.emitted_nodes

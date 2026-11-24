@@ -929,6 +929,82 @@ glabel same_ret_fn
         self.assertEqual(out.count("return 1;"), 1, out)
         self.assertIn("helper_void();", out)
 
+    def test_switch_deferred_shared_early_return(self) -> None:
+        asm = """
+.section .rodata
+jtbl_sw:
+  .word .L_c0
+  .word .L_ret_m1
+  .word .L_c2
+  .word .L_ret_m1
+  .word .L_c4
+  .word .L_ret_m1
+
+.section .text
+glabel sw_shared_ret
+  addiu $sp, $sp, -0x20
+  sw $ra, 0x18($sp)
+  bnez $a0, .L_ret_m1
+  nop
+  sltiu $v0, $a1, 6
+  beqz $v0, .L_def
+  sll $a1, $a1, 2
+  lui $t0, %hi(jtbl_sw)
+  addiu $t0, $t0, %lo(jtbl_sw)
+  addu $t0, $t0, $a1
+  lw $t0, ($t0)
+  jr $t0
+  nop
+.L_c0:
+  jal helper_a
+  nop
+  b .L_done
+  li $v0, 1
+.L_c2:
+  jal helper_b
+  nop
+  b .L_done
+  li $v0, 2
+.L_c4:
+  jal helper_c
+  nop
+.L_def:
+  li $v0, 3
+.L_done:
+  lw $ra, 0x18($sp)
+  jr $ra
+  addiu $sp, $sp, 0x20
+.L_ret_m1:
+  li $v0, -1
+  lw $ra, 0x18($sp)
+  jr $ra
+  addiu $sp, $sp, 0x20
+"""
+        out = _run_m2c(asm, ["--target", "mips-gcc-c", "--valid-syntax"])
+        sw_pos = out.find("switch (")
+        self.assertGreater(sw_pos, 0, out)
+        before_sw = out[:sw_pos]
+        self.assertNotIn("case ", before_sw, out)
+        self.assertNotIn("default:", before_sw, out)
+        self.assertIn("case 1:", out[sw_pos:], out)
+        self.assertIn("case 3:", out[sw_pos:], out)
+        self.assertIn("case 5:", out[sw_pos:], out)
+
+    def test_local_var_read_only_declared(self) -> None:
+        asm = """
+glabel ro_stack_vec
+  addiu $sp, $sp, -0x20
+  sw $ra, 0x18($sp)
+  jal fill_vec
+  addiu $a0, $sp, 0x10
+  lwc1 $f0, 0x14($sp)
+  lw $ra, 0x18($sp)
+  jr $ra
+  addiu $sp, $sp, 0x20
+"""
+        out = _run_m2c(asm, ["--target", "mips-gcc-c", "--valid-syntax"])
+        self.assertIn("sp14;", out, out)
+
 
 if __name__ == "__main__":
     unittest.main()

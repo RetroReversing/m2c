@@ -498,7 +498,7 @@ class StackInfo:
             if store:
                 self.weak_stack_var_types[location] = field_type
 
-            return LocalVar(location, type=field_type, path=field_path)
+            return LocalVar(location, type=field_type, path=field_path, stack_info=self)
 
     def maybe_get_register_var(self, reg: Register) -> Optional[Var]:
         return self.reg_vars.get(reg)
@@ -1602,9 +1602,14 @@ class LocalVar(Expression):
     value: int
     type: Type = field(compare=False)
     path: Optional[AccessPath] = field(compare=False)
+    stack_info: Optional[StackInfo] = field(default=None, compare=False, repr=False)
 
     def dependencies(self) -> List[Expression]:
         return []
+
+    def use(self) -> None:
+        if self.stack_info is not None and self.path is not None and len(self.path) == 2:
+            self.stack_info.add_local_var(self)
 
     def format(self, fmt: Formatter) -> str:
         fallback_name = f"unksp{format_hex(self.value)}"

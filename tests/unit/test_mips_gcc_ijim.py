@@ -1005,6 +1005,133 @@ glabel ro_stack_vec
         out = _run_m2c(asm, ["--target", "mips-gcc-c", "--valid-syntax"])
         self.assertIn("sp14;", out, out)
 
+    def test_valid_syntax_safe_deref_and_ptr_ops(self) -> None:
+        from m2c.options import Formatter
+        from m2c.translate import (
+            AddressOf,
+            BinaryOp,
+            Cast,
+            GlobalSymbol,
+            Literal,
+            SecondF64Half,
+            StructAccess,
+            UnaryOp,
+            Var,
+            format_assignment,
+        )
+        from m2c.types import Type
+
+        fmt = Formatter(valid_syntax=True)
+        # Offset-0 deref of s32 sum or void * must emit M2C_FIELD, not bare `*`
+        v_int = GlobalSymbol("x_int", Type.s32())
+        sa_int = StructAccess(v_int, 0, target_size=2, field_path=[0], stack_info=None, type=Type.u16())
+        self.assertEqual(sa_int.format(fmt), "M2C_FIELD(x_int, u16 *, 0)")
+
+        v_voidp = GlobalSymbol("p_void", Type.ptr())
+        sa_void = StructAccess(v_voidp, 0, target_size=4, field_path=[0], stack_info=None, type=Type.s32())
+        self.assertEqual(sa_void.format(fmt), "M2C_FIELD(p_void, s32 *, 0)")
+
+        # ptr + ptr and ptr & mask must cast to valid C
+        p1 = GlobalSymbol("p1", Type.ptr(Type.u16()))
+        p2 = GlobalSymbol("p2", Type.ptr(Type.s32()))
+        add_pp = BinaryOp(p1, "+", p2, Type.ptr(Type.s32()))
+        self.assertEqual(add_pp.format(fmt), "((unsigned char *)(p1) + (s32)(p2))")
+
+        and_pm = BinaryOp(v_voidp, "&", Literal(0xFFFF), Type.s32())
+        self.assertEqual(and_pm.format(fmt), "((s32)(p_void) & 0xFFFF)")
+
+        neg_p = UnaryOp("-", v_voidp, Type.s32())
+        self.assertEqual(neg_p.format(fmt), "-(s32)(p_void)")
+
+        # float <-> pointer reinterpret / explicit casts must not directly cast ptr <-> float
+        g_sym = GlobalSymbol("g_val", Type.s32())
+        c_p2f = Cast(AddressOf(g_sym, Type.ptr(Type.s32())), Type.f32(), reinterpret=True, silent=False)
+        self.assertEqual(c_p2f.format(fmt), "M2C_BITWISE(f32, (s32)(&g_val))")
+
+        c_p2d = Cast(AddressOf(g_sym, Type.ptr(Type.s32())), Type.f64(), reinterpret=False, silent=False)
+        self.assertEqual(c_p2d.format(fmt), "(f64) (s32) (&g_val)")
+
+        # SecondF64Half emits valid C under --valid-syntax
+        self.assertEqual(SecondF64Half().format(fmt), "M2C_ERROR(/* second half of f64 */)")
+
+        # Dead saved_reg_* assignment is elided as a null statement
+        saved = GlobalSymbol("saved_reg_s7", Type.s32())
+        dst = GlobalSymbol("var_s7", Type.s32())
+        self.assertEqual(format_assignment(dst, saved, fmt), "; /* var_s7 = saved_reg_s7; */")
+
+    def test_valid_syntax_bare_sp_and_mismatched_extern_arity(self) -> None:
+        asm = """
+glabel sp_and_arity
+  addiu $sp, $sp, -0x40
+  sw $ra, 0x38($sp)
+  sw $s0, 0x34($sp)
+  sll $v0, $a0, 2
+  addu $v0, $sp, $v0
+  lw $s0, 0x10($v0)
+  beqz $a1, .L_one_arg
+  nop
+  move $a0, $s0
+  jal var_callee
+  li $a1, 5
+  b .L_done
+  nop
+.L_one_arg:
+  jal var_callee
+  move $a0, $s0
+.L_done:
+  lw $s0, 0x34($sp)
+  lw $ra, 0x38($sp)
+  jr $ra
+  addiu $sp, $sp, 0x40
+"""
+        out = _run_m2c(asm, ["--target", "mips-gcc-c", "--valid-syntax"])
+        self.assertIn("u8 sp[0x40];", out, out)
+        self.assertIn("var_callee();", out, out)
+
+    def test_valid_syntax_saved_reg_phi_elided(self) -> None:
+        asm = """
+glabel saved_phi
+  addiu $sp, $sp, -0x20
+  sw $ra, 0x18($sp)
+  sw $s0, 0x14($sp)
+  beqz $a0, .L_skip
+  nop
+  li $s0, 7
+.L_skip:
+  beqz $a1, .L_ret
+  nop
+  jal use_val
+  move $a0, $s0
+.L_ret:
+  lw $s0, 0x14($sp)
+  lw $ra, 0x18($sp)
+  jr $ra
+  addiu $sp, $sp, 0x20
+"""
+        out = _run_m2c(asm, ["--target", "mips-gcc-c", "--valid-syntax"])
+        self.assertNotIn("= saved_reg_s0;\n", out, out)
+        self.assertIn("/* var_s0 = saved_reg_s0; */", out, out)
+
+    def test_valid_syntax_non_int_switch_and_jtbl_ref(self) -> None:
+        from m2c.if_statements import Body, Context, SwitchIndex, SwitchStatement
+        from m2c.options import Formatter, Options
+        from m2c.translate import GlobalSymbol, SwitchControl
+        from m2c.types import Type
+
+        fmt = Formatter(valid_syntax=True)
+        ctrl = SwitchControl(
+            control_expr=GlobalSymbol("arg2", Type.ptr()),
+            offset=0,
+            jump_table=None,
+            num_cases=2,
+            is_irregular=True,
+        )
+        # Dummy context with 1 switch so to_comment returns None
+        class _DummyCtx:
+            switch_nodes = {None: 0}
+        sw = SwitchStatement(ctrl, Body(False, []), SwitchIndex(_DummyCtx(), None))  # type: ignore[arg-type]
+        self.assertIn("switch ((s32)(arg2))", sw.format(fmt))
+
 
 if __name__ == "__main__":
     unittest.main()

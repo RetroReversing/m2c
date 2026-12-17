@@ -245,6 +245,7 @@ class Formatter:
     backwards_bss: bool = False
     synth_structs: bool = False
     fold_gcc_bool_bitwise: bool = False
+    used_bare_sp: bool = False
 
     def indent(self, line: str, indent: int = 0) -> str:
         return self.indent_step * max(indent + self.extra_indent, 0) + line

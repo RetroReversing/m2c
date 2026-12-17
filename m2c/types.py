@@ -799,6 +799,15 @@ class Type:
             return simple_ctype(unk_symbol)
         seen.add(data)
         size_bits = data.size_bits or 32
+        if fmt.valid_syntax and size_bits not in (8, 16, 32, 64):
+            if size_bits <= 8:
+                size_bits = 8
+            elif size_bits <= 16:
+                size_bits = 16
+            elif size_bits <= 32:
+                size_bits = 32
+            else:
+                size_bits = 64
         sign = "s" if data.sign & TypeData.SIGNED else "u"
 
         if data.enum is not None and data.enum.tag is not None:
@@ -844,6 +853,16 @@ class Type:
             assert data.fn_sig is not None
             return_ctype = data.fn_sig.return_type._to_ctype(seen.copy(), fmt)
 
+            if (
+                fmt.valid_syntax
+                and not data.fn_sig.params_known
+                and data.fn_sig.has_mismatched_call_arity
+            ):
+                return ca.FuncDecl(
+                    type=return_ctype,
+                    args=None,
+                )
+
             params: List[Union[ca.Decl, ca.ID, ca.Typename, ca.EllipsisParam]] = []
             for param in data.fn_sig.params:
                 decl = ca.Decl(
@@ -877,6 +896,8 @@ class Type:
             dim: Optional[ca.Constant] = None
             if data.array_dim is not None:
                 dim = ca.Constant(value=fmt.format_int(data.array_dim), type="")
+            elif fmt.valid_syntax:
+                dim = ca.Constant(value="1", type="")
             return ca.ArrayDecl(
                 type=data.ptr_to._to_ctype(seen.copy(), fmt),
                 dim=dim,
@@ -1328,6 +1349,8 @@ class FunctionSignature:
     params: List[FunctionParam] = field(default_factory=list)
     params_known: bool = False
     is_variadic: bool = False
+    seen_call_arity: Optional[int] = None
+    has_mismatched_call_arity: bool = False
 
     def unify(self, other: FunctionSignature, *, seen: Set[TypeData]) -> bool:
         if self.params_known and other.params_known:
@@ -1347,11 +1370,29 @@ class FunctionSignature:
         # If one side has fewer params (and params_known is not True), then
         # extend its param list to match the other side
         if not self.params_known:
+            if (
+                self.seen_call_arity is not None
+                and other.seen_call_arity is not None
+                and self.seen_call_arity != other.seen_call_arity
+            ):
+                self.has_mismatched_call_arity = True
+            self.has_mismatched_call_arity |= other.has_mismatched_call_arity
+            if self.seen_call_arity is None:
+                self.seen_call_arity = other.seen_call_arity
             self.is_variadic |= other.is_variadic
             self.params_known |= other.params_known
             while len(other.params) > len(self.params):
                 self.params.append(other.params[len(self.params)])
         if not other.params_known:
+            if (
+                self.seen_call_arity is not None
+                and other.seen_call_arity is not None
+                and self.seen_call_arity != other.seen_call_arity
+            ):
+                other.has_mismatched_call_arity = True
+            other.has_mismatched_call_arity |= self.has_mismatched_call_arity
+            if other.seen_call_arity is None:
+                other.seen_call_arity = self.seen_call_arity
             other.is_variadic |= self.is_variadic
             other.params_known |= self.params_known
             while len(self.params) > len(other.params):

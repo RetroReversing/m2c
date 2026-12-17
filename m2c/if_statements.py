@@ -47,6 +47,9 @@ from .translate import (
     StructAccess,
     SwitchControl,
     UnaryOp,
+    _declared_c_type,
+    _expr_c_is_pointer,
+    _is_c_float_type,
     early_unwrap,
     early_unwrap_ints,
     fold_bool_bitwise,
@@ -73,6 +76,8 @@ class Context:
     emitted_nodes: Set[Node] = field(default_factory=set)
     has_warned: bool = False
     loop_stack: List[Tuple[Optional[Node], Optional[Node]]] = field(default_factory=list)
+    switch_stack: List[SwitchIndex] = field(default_factory=list)
+    return_type: Optional[Type] = None
 
     def add_switch(self, node: Node) -> SwitchIndex:
         self.switch_nodes[node] = 0
@@ -172,7 +177,11 @@ class SwitchStatement:
             comments.append("unable to parse jump table")
         elif self.jump.jump_table is not None and body_is_empty:
             comments.append(f"jump table: {self.jump.jump_table.c_symbol_name}")
-        head = f"switch ({format_expr(self.jump.control_expr, fmt)})"
+        ctrl_expr = self.jump.control_expr
+        ctrl_str = format_expr(ctrl_expr, fmt)
+        if fmt.valid_syntax and not ctrl_expr.type.is_int():
+            ctrl_str = f"(s32)({ctrl_str})"
+        head = f"switch ({ctrl_str})"
         if body_is_empty:
             lines.append(fmt.with_comments(f"{head};", comments))
         else:
@@ -227,16 +236,23 @@ class SimpleStatement:
 class LabelStatement:
     context: Context
     node: Node
+    enclosing_switch: Optional[SwitchIndex] = None
+
+    def _active_cases(self) -> List[Tuple[SwitchIndex, str]]:
+        cases = self.context.case_nodes.get(self.node, [])
+        if self.context.fmt.valid_syntax and self.enclosing_switch is not None:
+            return [
+                (idx, lbl) for idx, lbl in cases if idx == self.enclosing_switch
+            ]
+        return cases
 
     def should_write(self) -> bool:
-        return self.node in self.context.goto_nodes or bool(
-            self.context.case_nodes.get(self.node)
-        )
+        return self.node in self.context.goto_nodes or bool(self._active_cases())
 
     def format(self, fmt: Formatter) -> str:
         lines = []
         if self.node in self.context.case_nodes:
-            for index, case_label in self.context.case_nodes[self.node]:
+            for index, case_label in self._active_cases():
                 comment = index.to_comment(fmt)
                 comments = [comment] if comment else []
                 lines.append(fmt.with_comments(f"{case_label}:", comments, indent=-1))
@@ -509,7 +525,13 @@ def emit_node(context: Context, node: Node, body: Body) -> bool:
                     f"Duplicate return node #{node.name()}. Try simplifying control flow for better match"
                 )
     else:
-        body.add_statement(LabelStatement(context, node))
+        body.add_statement(
+            LabelStatement(
+                context,
+                node,
+                context.switch_stack[-1] if context.switch_stack else None,
+            )
+        )
         context.emitted_nodes.add(node)
 
     body.add_node(node, comment_empty=True)
@@ -1160,6 +1182,13 @@ def emit_return(context: Context, node: ReturnNode, body: Body) -> None:
     ret = ret_info.return_value
     if ret is not None:
         ret_str = format_expr(ret, context.fmt)
+        if context.fmt.valid_syntax and context.return_type is not None:
+            rt = context.return_type
+            at = _declared_c_type(ret, context.fmt)
+            if rt.is_pointer_or_array() and _is_c_float_type(at):
+                ret_str = f"({rt.format(context.fmt)}) M2C_BITWISE(s32, {ret_str})"
+            elif _is_c_float_type(rt) and _expr_c_is_pointer(ret):
+                ret_str = f"M2C_BITWISE({rt.format(context.fmt)}, (s32)({ret_str}))"
         body.add_statement(SimpleStatement(f"return {ret_str};", is_jump=True))
         context.is_void = False
     else:
@@ -1222,19 +1251,34 @@ def build_switch_statement(
     next_sorted_cases.extend(sorted_cases[1:])
     next_sorted_cases.append(None)
     context.loop_stack.append((None, None))
+    context.switch_stack.append(switch_index)
     try:
         for case, next_case in zip(sorted_cases, next_sorted_cases):
             if case in context.emitted_nodes or case is end:
-                if case is not end and case in deferred_cases:
-                    for _, clbl in deferred_cases[case]:
-                        comments = [lambda fmt: switch_index.to_comment(fmt)]
-                        switch_body.add_statement(
-                            SimpleStatement(f"{clbl}:", comments=comments, indent=-1)
-                        )
-                    if isinstance(case, ReturnNode) and not case.block.is_safeguard and not get_block_info(case).statements_to_write():
-                        emit_return(context, case, switch_body)
-                    else:
-                        emit_goto(context, case, switch_body)
+                if case is not end:
+                    my_deferred = list(deferred_cases.get(case, []))
+                    if context.fmt.valid_syntax and case in context.case_nodes:
+                        rem2: List[Tuple[SwitchIndex, str]] = []
+                        for idx, clbl in context.case_nodes[case]:
+                            if idx == switch_index:
+                                my_deferred.append((idx, clbl))
+                            else:
+                                rem2.append((idx, clbl))
+                        context.case_nodes[case] = rem2
+                    if my_deferred:
+                        for _, clbl in my_deferred:
+                            comments = [lambda fmt: switch_index.to_comment(fmt)]
+                            switch_body.add_statement(
+                                SimpleStatement(f"{clbl}:", comments=comments, indent=-1)
+                            )
+                        if (
+                            isinstance(case, ReturnNode)
+                            and not case.block.is_safeguard
+                            and not get_block_info(case).statements_to_write()
+                        ):
+                            emit_return(context, case, switch_body)
+                        else:
+                            emit_goto(context, case, switch_body)
             elif (
                 next_case is not None
                 and next_case not in context.emitted_nodes
@@ -1249,6 +1293,7 @@ def build_switch_statement(
                 if not switch_body.ends_in_jump():
                     switch_body.add_statement(SimpleStatement("break;", is_jump=True))
     finally:
+        context.switch_stack.pop()
         context.loop_stack.pop()
     return SwitchStatement(jump, switch_body, switch_index)
 
@@ -2844,7 +2889,12 @@ def build_body(context: Context, options: Options) -> Body:
 
 def get_function_text(function_info: FunctionInfo, options: Options) -> str:
     fmt = options.formatter()
-    context = Context(flow_graph=function_info.flow_graph, options=options, fmt=fmt)
+    context = Context(
+        flow_graph=function_info.flow_graph,
+        options=options,
+        fmt=fmt,
+        return_type=function_info.return_type,
+    )
     body: Body = build_body(context, options)
 
     function_lines: List[str] = []
@@ -2888,6 +2938,13 @@ def get_function_text(function_info: FunctionInfo, options: Options) -> str:
     with fmt.indented():
         # Format the body first, because this can result in additional type inferencce
         formatted_body = body.format(fmt)
+
+        if fmt.valid_syntax and fmt.used_bare_sp:
+            sp_size = max(function_info.stack_info.allocated_stack_size, 0x10)
+            function_lines.append(
+                SimpleStatement(f"u8 sp[{fmt.format_int(sp_size)}];").format(fmt)
+            )
+            any_decl = True
 
         local_vars = function_info.stack_info.local_vars
         # GCC's stack is ordered low-to-high (e.g. `int sp10; int sp14;`)

@@ -508,7 +508,7 @@ def handle_addi_real(
         # Keep track of all local variables that we take addresses of.
         var = stack_info.get_stack_var(imm.value, store=False)
         if isinstance(var, LocalVar):
-            stack_info.add_local_var(var)
+            var.use()
         return AddressOf(var, type=var.type.reference())
     else:
         return add_imm(output_reg, source, imm, args)

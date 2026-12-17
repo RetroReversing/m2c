@@ -71,6 +71,7 @@ from .types import (
     FunctionSignature,
     StructDeclaration,
     Type,
+    TypeData,
     TypePool,
 )
 
@@ -376,6 +377,26 @@ class StackInfo:
         return self.param_names.get(loc)
 
     def add_local_var(self, var: LocalVar) -> None:
+        if (
+            var.path is not None
+            and len(var.path) > 2
+            and isinstance(var.path[1], str)
+        ):
+            sp_type = self.stack_pointer_type
+            target = sp_type.get_pointer_target() if sp_type is not None else None
+            stack_struct = (
+                target.get_struct_declaration() if target is not None else None
+            )
+            if stack_struct is not None:
+                for fld in stack_struct.fields:
+                    if fld.name == var.path[1]:
+                        var = LocalVar(
+                            fld.offset,
+                            type=fld.type,
+                            path=[0, fld.name],
+                            stack_info=self,
+                        )
+                        break
         if any(v.value == var.value for v in self.local_vars):
             return
         self.local_vars.append(var)
@@ -451,7 +472,7 @@ class StackInfo:
         if self.in_callee_save_reg_region(location):
             # Some annoying bookkeeping instruction. To avoid
             # further special-casing, just return whatever - it won't matter.
-            return LocalVar(location, type=Type.any_reg(), path=None)
+            return LocalVar(location, type=Type.any_reg(), path=None, stack_info=self)
         elif self.location_above_stack(location):
             offset = location - self.allocated_stack_size
             ret, arg = self.get_argument_above_stack(offset)
@@ -1004,6 +1025,8 @@ class SecondF64Half(Expression):
         return []
 
     def format(self, fmt: Formatter) -> str:
+        if fmt.valid_syntax:
+            return "M2C_ERROR(/* second half of f64 */)"
         return "(second half of f64)"
 
 
@@ -1266,6 +1289,55 @@ class BinaryOp(Condition):
         if self.op in ("==", "!=") and isinstance(right_expr, Literal):
             right_expr = elide_literal_casts(as_type(right_expr, left_expr.type, True))
 
+        # Handle illegal pointer binary operations under --valid-syntax
+        if fmt.valid_syntax:
+            l_is_ptr = _expr_c_is_pointer(left_expr)
+            r_is_ptr = _expr_c_is_pointer(right_expr)
+            if self.op == "+" and l_is_ptr and r_is_ptr:
+                return f"((unsigned char *)({left_expr.format(fmt)}) + (s32)({right_expr.format(fmt)}))"
+            if self.op == "-" and l_is_ptr and r_is_ptr:
+                lt = (
+                    left_expr.type.get_array()[0]
+                    if left_expr.type.is_array()
+                    else left_expr.type.get_pointer_target()
+                )
+                rt = (
+                    right_expr.type.get_array()[0]
+                    if right_expr.type.is_array()
+                    else right_expr.type.get_pointer_target()
+                )
+                if (
+                    lt is None
+                    or rt is None
+                    or lt.is_void()
+                    or rt.is_void()
+                    or lt.get_size_bytes() is None
+                    or rt.get_size_bytes() is None
+                    or lt.format(fmt) != rt.format(fmt)
+                ):
+                    return f"((s32)({left_expr.format(fmt)}) - (s32)({right_expr.format(fmt)}))"
+            if self.op in ("+", "-"):
+                inc_ptr: Optional[Expression] = None
+                inc_off: Optional[Expression] = None
+                if l_is_ptr and not r_is_ptr:
+                    inc_ptr, inc_off = left_expr, right_expr
+                elif self.op == "+" and r_is_ptr and not l_is_ptr:
+                    inc_ptr, inc_off = right_expr, left_expr
+                if inc_ptr is not None and inc_off is not None:
+                    inc_t = (
+                        inc_ptr.type.get_array()[0]
+                        if inc_ptr.type.is_array()
+                        else inc_ptr.type.get_pointer_target()
+                    )
+                    if (
+                        inc_ptr.type.is_pointer_or_array()
+                        and (inc_t is None or inc_t.is_void() or inc_t.get_size_bytes() is None)
+                    ):
+                        inc_ptr_s = inc_ptr.format(fmt)
+                        if _is_c_float_type(_declared_c_type(inc_ptr, fmt)):
+                            inc_ptr_s = f"M2C_BITWISE(s32, {inc_ptr_s})"
+                        return f"((unsigned char *)({inc_ptr_s}) {self.op} {inc_off.format(fmt)})"
+
         # Scale byte offsets on typed pointers under --valid-syntax so
         # `s32 *p; p + 0x10` becomes `p + 4` and `(idx * 6) + &sym_s16` stays byte-accurate.
         if fmt.valid_syntax and self.is_byte_ptr_add and self.op in ("+", "-"):
@@ -1310,6 +1382,8 @@ class BinaryOp(Condition):
                             right_expr = scaled_lit
                         else:
                             lhs_str = ptr_e.format(fmt)
+                            if _declared_c_type(ptr_e, fmt).is_float():
+                                lhs_str = f"M2C_BITWISE(s32, {lhs_str})"
                             rhs_str = off_e.format(fmt)
                             if "[" in ptr_t_str or "(" in ptr_t_str:
                                 return f"((unsigned char *){lhs_str} {self.op} {rhs_str})"
@@ -1334,6 +1408,8 @@ class BinaryOp(Condition):
                             right_expr = off_uw.right
                         else:
                             lhs_str = ptr_e.format(fmt)
+                            if _declared_c_type(ptr_e, fmt).is_float():
+                                lhs_str = f"M2C_BITWISE(s32, {lhs_str})"
                             rhs_str = off_e.format(fmt)
                             if swapped:
                                 pass
@@ -1355,6 +1431,12 @@ class BinaryOp(Condition):
             rhs = right_expr.format(fmt, force_dec=True)
         else:
             rhs = right_expr.format(fmt)
+
+        if fmt.valid_syntax and self.op in ("&", "|", "^", "<<", ">>", "*", "/", "%"):
+            if _expr_c_is_pointer(left_expr):
+                lhs = f"(s32)({lhs})"
+            if _expr_c_is_pointer(right_expr):
+                rhs = f"(s32)({rhs})"
 
         # These aren't real operators (or functions); format them as a fn call
         if self.op in PSEUDO_FUNCTION_OPS:
@@ -1407,6 +1489,10 @@ class UnaryOp(Condition):
         # These aren't real operators (or functions); format them as a fn call
         if self.op in PSEUDO_FUNCTION_OPS:
             return f"{self.op}({format_expr(self.expr, fmt)})"
+
+        if fmt.valid_syntax and self.op in ("-", "~", "+"):
+            if _expr_c_is_pointer(self.expr):
+                return f"{self.op}(s32)({self.expr.format(fmt)})"
 
         return f"{self.op}{self.expr.format(fmt)}"
 
@@ -1524,7 +1610,8 @@ class Cast(Expression):
                         )
                     if (
                         isinstance(
-                            inner_u, (ArrayAccess, StructAccess, GlobalSymbol, LocalVar)
+                            inner_u,
+                            (ArrayAccess, StructAccess, GlobalSymbol, LocalVar, Var, PassedInArg),
                         )
                         and not (
                             isinstance(inner_u, GlobalSymbol)
@@ -1534,6 +1621,10 @@ class Cast(Expression):
                         and "(" not in t_s
                     ):
                         return f"(*({t_s} *) &({inner_s}))"
+                if _is_c_float_type(self.type) and _expr_c_is_pointer(inner_u):
+                    return f"M2C_BITWISE({self.type.format(fmt)}, (s32)({self.expr.format(fmt)}))"
+                if self.type.is_pointer_or_array() and _is_c_float_type(_declared_c_type(inner_u, fmt)):
+                    return f"({self.type.format(fmt)}) M2C_BITWISE(s32, {self.expr.format(fmt)})"
                 return f"M2C_BITWISE({self.type.format(fmt)}, {self.expr.format(fmt)})"
             return f"(bitwise {self.type.format(fmt)}) {self.expr.format(fmt)}"
         if self.reinterpret and (
@@ -1562,6 +1653,25 @@ class Cast(Expression):
         fn_sig = self.type.get_function_pointer_signature()
         if fn_sig:
             return f"(({self.type.format(fmt)}) {self.expr.format(fmt)})"
+
+        if fmt.valid_syntax and (
+            (_is_c_float_type(self.type) and _expr_c_is_pointer(self.expr))
+            or (
+                self.type.is_pointer_or_array()
+                and _is_c_float_type(_declared_c_type(self.expr, fmt))
+            )
+        ):
+            inner_u = late_unwrap(self.expr)
+            if (
+                self.type.is_pointer_or_array()
+                and _is_c_float_type(_declared_c_type(inner_u, fmt))
+                and isinstance(
+                    inner_u,
+                    (ArrayAccess, StructAccess, GlobalSymbol, LocalVar, Var, PassedInArg),
+                )
+            ):
+                return f"(*({self.type.format(fmt)} *) &({self.expr.format(fmt)}))"
+            return f"({self.type.format(fmt)}) (s32) ({self.expr.format(fmt)})"
 
         return f"({self.type.format(fmt)}) {self.expr.format(fmt)}"
 
@@ -1593,7 +1703,25 @@ class FuncCall(Expression):
         # TODO: The function type may have a different number of params than it had
         # when the FuncCall was created. Should we warn that there may be the wrong
         # number of arguments at this callsite?
-        args = ", ".join(format_expr(arg, fmt) for arg in self.args)
+        if fmt.valid_syntax and fn_sig is not None and not fn_sig.has_mismatched_call_arity:
+            arg_strs: List[str] = []
+            for i, arg in enumerate(self.args):
+                arg_s = format_expr(arg, fmt)
+                if i < len(fn_sig.params):
+                    pt = fn_sig.params[i].type
+                    at = _declared_c_type(arg, fmt)
+                    if pt.is_pointer_or_array() and at.is_float():
+                        pt_s = pt.format(fmt)
+                        arg_s = f"({pt_s}) M2C_BITWISE(s32, {arg_s})"
+                    elif pt.is_float() and _expr_c_is_pointer(arg):
+                        pt_s = pt.format(fmt)
+                        arg_s = f"M2C_BITWISE({pt_s}, (s32)({arg_s}))"
+                arg_strs.append(arg_s)
+            while len(arg_strs) < len(fn_sig.params):
+                arg_strs.append("0 /* missing arg */")
+            args = ", ".join(arg_strs)
+        else:
+            args = ", ".join(format_expr(arg, fmt) for arg in self.args)
         return f"{target.format(fmt)}({args})"
 
 
@@ -1608,8 +1736,26 @@ class LocalVar(Expression):
         return []
 
     def use(self) -> None:
-        if self.stack_info is not None and self.path is not None and len(self.path) == 2:
+        if self.stack_info is None:
+            return
+        if self.path is None or len(self.path) == 2:
             self.stack_info.add_local_var(self)
+        elif len(self.path) > 2 and isinstance(self.path[1], str):
+            sp_type = self.stack_info.stack_pointer_type
+            target = sp_type.get_pointer_target() if sp_type is not None else None
+            stack_struct = target.get_struct_declaration() if target is not None else None
+            if stack_struct is not None:
+                for fld in stack_struct.fields:
+                    if fld.name == self.path[1]:
+                        self.stack_info.add_local_var(
+                            LocalVar(
+                                fld.offset,
+                                type=fld.type,
+                                path=[0, fld.name],
+                                stack_info=self.stack_info,
+                            )
+                        )
+                        break
 
     def format(self, fmt: Formatter) -> str:
         fallback_name = f"unksp{format_hex(self.value)}"
@@ -1625,12 +1771,33 @@ class LocalVar(Expression):
         """Return a declaration for this LocalVar, if required."""
         # If len(self.path) > 2, then this local is an inner field of another
         # local, so it doesn't need to be declared.
-        if (
-            self.path is None
-            or len(self.path) != 2
-            or not isinstance(self.path[1], str)
-        ):
+        if self.path is None:
+            if fmt.valid_syntax:
+                return self.type.to_decl(f"unksp{format_hex(self.value)}", fmt)
             return None
+        if len(self.path) != 2 or not isinstance(self.path[1], str):
+            return None
+        if fmt.valid_syntax and self.type.is_array():
+            elem_type, dim = self.type.get_array()
+            if dim is None and elem_type is not None:
+                elem_size = elem_type.get_size_bytes() or 4
+                next_off: Optional[int] = None
+                if self.stack_info is not None:
+                    sp_type = self.stack_info.stack_pointer_type
+                    target = sp_type.get_pointer_target() if sp_type is not None else None
+                    stack_struct = (
+                        target.get_struct_declaration() if target is not None else None
+                    )
+                    if stack_struct is not None:
+                        for fld in stack_struct.fields:
+                            if fld.offset > self.value:
+                                next_off = fld.offset
+                                break
+                    if next_off is None and self.stack_info.allocated_stack_size > self.value:
+                        next_off = self.stack_info.allocated_stack_size
+                slot_bytes = (next_off - self.value) if next_off is not None else elem_size
+                count = max(1, slot_bytes // elem_size)
+                return Type.array(elem_type, count).to_decl(self.path[1], fmt)
         return self.type.to_decl(self.path[1], fmt)
 
 
@@ -1792,7 +1959,16 @@ class StructAccess(Expression):
             has_nonzero_access = True
         elif fmt.valid_syntax and (self.offset != 0 or has_nonzero_access):
             offset_str = fmt.format_int(self.offset)
-            return f"M2C_FIELD({var.format(fmt)}, {Type.ptr(self.type).format(fmt)}, {offset_str})"
+            var_s = var.format(fmt)
+            if _declared_c_type(var, fmt).is_float():
+                if isinstance(
+                    var,
+                    (ArrayAccess, StructAccess, GlobalSymbol, LocalVar, Var, PassedInArg),
+                ):
+                    var_s = f"(*(s32 *) &({var_s}))"
+                else:
+                    var_s = f"M2C_BITWISE(s32, {var_s})"
+            return f"M2C_FIELD({var_s}, {Type.ptr(self.type).format(fmt)}, {offset_str})"
         else:
             prefix = "unk" + ("_" if fmt.coding_style.unknown_underscore else "")
             field_path = [0, prefix + format_hex(self.offset)]
@@ -1814,9 +1990,158 @@ class StructAccess(Expression):
 
         # Rewrite `x->unk0` to `*x` and `x.unk0` to `x`, unless has_nonzero_access
         if self.offset == 0 and not has_nonzero_access:
+            if fmt.valid_syntax and deref and not _is_valid_c_deref_expr(var):
+                acc_type = (
+                    Type.s32()
+                    if (self.type.is_void() or self.type.is_function())
+                    else self.type
+                )
+                ptr_t_str = Type.ptr(acc_type).format(fmt)
+                var_s = var.format(fmt)
+                if _declared_c_type(var, fmt).is_float():
+                    if isinstance(
+                        var,
+                        (ArrayAccess, StructAccess, GlobalSymbol, LocalVar, Var, PassedInArg),
+                    ):
+                        var_s = f"(*(s32 *) &({var_s}))"
+                    else:
+                        var_s = f"M2C_BITWISE(s32, {var_s})"
+                return f"M2C_FIELD({var_s}, {ptr_t_str}, 0)"
             return f"{'*' if deref else ''}{var.format(fmt)}"
 
         return f"{parenthesize_for_struct_access(var, fmt)}{field_name}"
+
+
+def _is_c_float_type(t: Type) -> bool:
+    """Return True if `t` formats as `f32`/`f64` in C."""
+    d = t.data()
+    if (d.kind & TypeData.K_ANYREG) == TypeData.K_ANYREG and (
+        d.likely_kind & (TypeData.K_INT | TypeData.K_FLOAT)
+    ) not in (TypeData.K_INT, TypeData.K_FLOAT):
+        return False
+    return (
+        d.kind == TypeData.K_FLOAT
+        or (d.likely_kind & (TypeData.K_FLOAT | TypeData.K_INT)) == TypeData.K_FLOAT
+    )
+
+
+def _c_pointer_target(expr: Expression) -> Optional[Type]:
+    """Return the C pointee type of `expr` as formatted under --valid-syntax."""
+    expr = late_unwrap(expr)
+    if isinstance(expr, BinaryOp) and expr.op in ("+", "-"):
+        left = late_unwrap(expr.left)
+        right = late_unwrap(expr.right)
+        if left.type.is_pointer_or_array() and not right.type.is_pointer_or_array():
+            return _c_pointer_target(left)
+        if expr.op == "+" and right.type.is_pointer_or_array() and not left.type.is_pointer_or_array():
+            return _c_pointer_target(right)
+        return None
+    t = expr.type
+    if not t.is_pointer_or_array():
+        return None
+    return t.get_array()[0] if t.is_array() else t.get_pointer_target()
+
+
+def _declared_c_type(expr: Expression, fmt: Formatter) -> Type:
+    """Return the actual declared C type for `expr`, resolving aliased PassedInArg and weak LocalVar slots."""
+    expr = late_unwrap(expr)
+    if isinstance(expr, PassedInArg):
+        name = expr.format(fmt)
+        for arg in expr.stack_info.arguments:
+            if arg.format(fmt) == name:
+                return arg.type
+    if isinstance(expr, LocalVar) and expr.stack_info is not None:
+        for lv in expr.stack_info.local_vars:
+            if lv.value == expr.value:
+                return lv.type
+    if isinstance(expr, StructAccess):
+        var = late_unwrap(expr.struct_var)
+        has_nz = (
+            expr.stack_info.has_nonzero_access(var)
+            if expr.stack_info is not None
+            else False
+        )
+        fp = expr.late_field_path()
+        if expr.offset == 0 and not has_nz and (fp is None or fp == [0]):
+            if _is_valid_c_deref_expr(var):
+                vt = _declared_c_type(var, fmt)
+                pt = vt.get_array()[0] if vt.is_array() else vt.get_pointer_target()
+                if pt is not None:
+                    return pt
+    return expr.type
+
+
+def _expr_c_is_pointer(expr: Expression) -> bool:
+    """Return True if `expr` will have a pointer/array type in formatted C."""
+    expr = late_unwrap(expr)
+    if isinstance(expr, AddressOf):
+        return True
+    if expr.type.is_pointer_or_array():
+        return True
+    if isinstance(expr, BinaryOp):
+        if expr.op == "+":
+            return _expr_c_is_pointer(expr.left) or _expr_c_is_pointer(expr.right)
+        if expr.op == "-":
+            return _expr_c_is_pointer(expr.left) and not _expr_c_is_pointer(expr.right)
+    return False
+
+
+def _is_valid_c_deref_expr(expr: Expression) -> bool:
+    """Return True if `expr` formats to a complete, non-void, non-function C pointer/array."""
+    expr = late_unwrap(expr)
+    if isinstance(expr, ErrorExpr):
+        return False
+    if isinstance(expr, GlobalSymbol) and (
+        expr.c_symbol_name == "sp" or expr.c_symbol_name.startswith("saved_reg_")
+    ):
+        return False
+    if isinstance(expr, StructAccess):
+        # If this inner StructAccess will format as `*inner_var`, its C type is
+        # inner_var's pointee type (not necessarily expr.type if inner_var is a byte-ptr cast).
+        inner_var = late_unwrap(expr.struct_var)
+        has_nz = (
+            expr.stack_info.has_nonzero_access(inner_var)
+            if expr.stack_info is not None
+            else False
+        )
+        fp = expr.late_field_path()
+        if expr.offset == 0 and not has_nz and (fp is None or fp == [0]):
+            if _is_valid_c_deref_expr(inner_var):
+                pt = _c_pointer_target(inner_var)
+                if pt is None or not pt.is_pointer_or_array():
+                    return False
+                pt2 = pt.get_array()[0] if pt.is_array() else pt.get_pointer_target()
+                if pt2 is None or pt2.is_void() or pt2.is_function() or pt2.get_size_bytes() is None:
+                    return False
+                return True
+            # Otherwise inner formats as M2C_FIELD(..., T *, 0) whose C type is expr.type
+    if isinstance(expr, BinaryOp):
+        left = late_unwrap(expr.left)
+        right = late_unwrap(expr.right)
+        if expr.op == "+":
+            l_ptr = _is_valid_c_deref_expr(left)
+            r_ptr = _is_valid_c_deref_expr(right)
+            if l_ptr and not right.type.is_pointer_or_array() and not right.type.is_float():
+                return True
+            if r_ptr and not left.type.is_pointer_or_array() and not left.type.is_float():
+                return True
+            return False
+        if expr.op == "-":
+            return (
+                _is_valid_c_deref_expr(left)
+                and not right.type.is_pointer_or_array()
+                and not right.type.is_float()
+            )
+        return False
+    t = expr.type
+    if not t.is_pointer_or_array():
+        return False
+    target = t.get_array()[0] if t.is_array() else t.get_pointer_target()
+    if target is None or target.is_void() or target.is_function():
+        return False
+    if target.get_size_bytes() is None:
+        return False
+    return True
 
 
 @dataclass(frozen=True, eq=True)
@@ -1830,8 +2155,23 @@ class ArrayAccess(Expression):
         return [self.ptr, self.index]
 
     def format(self, fmt: Formatter) -> str:
-        base = parenthesize_for_struct_access(self.ptr, fmt)
         index = format_expr(self.index, fmt)
+        if fmt.valid_syntax and not _is_valid_c_deref_expr(self.ptr):
+            elem_t = (
+                Type.u8()
+                if (
+                    self.type.is_void()
+                    or self.type.is_function()
+                    or self.type.get_size_bytes() is None
+                )
+                else self.type
+            )
+            ptr_t_str = Type.ptr(elem_t).format(fmt)
+            base_s = self.ptr.format(fmt)
+            if late_unwrap(self.ptr).type.is_float():
+                base_s = f"M2C_BITWISE(s32, {base_s})"
+            return f"(({ptr_t_str})({base_s}))[{index}]"
+        base = parenthesize_for_struct_access(self.ptr, fmt)
         return f"{base}[{index}]"
 
 
@@ -1876,6 +2216,11 @@ class GlobalSymbol(Expression):
         return ret
 
     def format(self, fmt: Formatter) -> str:
+        if fmt.valid_syntax:
+            if self.c_symbol_name == "sp":
+                fmt.used_bare_sp = True
+            elif self.c_symbol_name.startswith("saved_reg_"):
+                return f"0 /* {self.c_symbol_name} */"
         return self.c_symbol_name
 
     def potential_array_dim(self, element_size: int) -> Tuple[int, int]:
@@ -3184,7 +3529,55 @@ def format_assignment(
                     if "[" in ptr_t_str or "(" in ptr_t_str:
                         return f"{dest_str} = ((unsigned char *){dest_str} {source.op} {rhs_str});"
                     return f"{dest_str} = ({ptr_t_str})((unsigned char *){dest_str} {source.op} {rhs_str});"
+            if fmt.valid_syntax:
+                dst_decl_t = (
+                    _declared_c_type(dest, fmt)
+                    if isinstance(dest, Expression)
+                    else dest.type
+                )
+                rhs_decl_t = _declared_c_type(rhs_uw, fmt)
+                if dst_decl_t.is_pointer_or_array() and (
+                    rhs_decl_t.is_float() or source.type.is_float()
+                ):
+                    dest_s = dest.format(fmt)
+                    ft = source.type if source.type.is_float() else rhs_decl_t
+                    ft_s = ft.format(fmt)
+                    if isinstance(
+                        dest,
+                        (ArrayAccess, StructAccess, GlobalSymbol, LocalVar, Var, PassedInArg),
+                    ):
+                        return f"(*({ft_s} *) &({dest_s})) {source.op}= {format_expr(rhs, fmt)};"
+                    return f"{dest_s} = ({dst_decl_t.format(fmt)}) M2C_BITWISE(s32, M2C_BITWISE({ft_s}, (s32)({dest_s})) {source.op} {format_expr(rhs, fmt)});"
+            if (
+                fmt.valid_syntax
+                and source.op == "+"
+                and _expr_c_is_pointer(dest)
+                and _expr_c_is_pointer(rhs_uw)
+            ):
+                dest_s = dest.format(fmt)
+                rhs_s = format_expr(rhs, fmt)
+                dt_s = dest.type.format(fmt)
+                if "[" in dt_s or "(" in dt_s:
+                    return f"{dest_s} = ((unsigned char *)({dest_s}) + (s32)({rhs_s}));"
+                return f"{dest_s} = ({dt_s})((unsigned char *)({dest_s}) + (s32)({rhs_s}));"
             return f"{dest.format(fmt)} {source.op}= {format_expr(rhs, fmt)};"
+    if fmt.valid_syntax:
+        if isinstance(source, GlobalSymbol) and source.c_symbol_name.startswith(
+            "saved_reg_"
+        ):
+            return f"; /* {dest.format(fmt)} = {source.c_symbol_name}; */"
+        src_t = _declared_c_type(source, fmt)
+        dst_t = _declared_c_type(dest, fmt) if isinstance(dest, Expression) else dest.type
+        if dst_t.is_pointer_or_array() and src_t.is_float():
+            dest_s = dest.format(fmt)
+            if isinstance(
+                dest,
+                (ArrayAccess, StructAccess, GlobalSymbol, LocalVar, Var, PassedInArg),
+            ):
+                return f"(*({src_t.format(fmt)} *) &({dest_s})) = {format_expr(source, fmt)};"
+            return f"{dest_s} = ({dst_t.format(fmt)}) M2C_BITWISE(s32, {format_expr(source, fmt)});"
+        if dst_t.is_float() and src_t.is_pointer_or_array():
+            return f"{dest.format(fmt)} = M2C_BITWISE({dst_t.format(fmt)}, (s32)({format_expr(source, fmt)}));"
     return f"{dest.format(fmt)} = {format_expr(source, fmt)};"
 
 
@@ -4229,6 +4622,10 @@ class NodeState:
                 func_args.append(arg)
 
         if not fn_sig.params_known:
+            if fn_sig.seen_call_arity is None:
+                fn_sig.seen_call_arity = len(func_args)
+            elif fn_sig.seen_call_arity != len(func_args):
+                fn_sig.has_mismatched_call_arity = True
             while len(func_args) > len(fn_sig.params):
                 fn_sig.params.append(FunctionParam())
             # When the function signature isn't provided, the we only assume that each
@@ -4902,8 +5299,10 @@ class GlobalInfo:
                 is_const = data_entry is not None and data_entry.is_readonly
 
                 if data_entry and data_entry.is_jtbl:
-                    # Skip jump tables
-                    continue
+                    if not fmt.valid_syntax:
+                        # Skip jump tables
+                        continue
+                    data_entry = None
                 if is_in_file and is_global and sym.type.is_function():
                     # Skip externally-declared functions that are defined here
                     continue

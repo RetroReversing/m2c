@@ -507,7 +507,12 @@ class GccUtfDoublePattern(AsmPattern):
         m = matcher.try_match(self.pat_bgezl_f32)
         if m is not None:
             hi_i, lo_i = m.body[4], m.body[5]
-            if isinstance(hi_i, Instruction) and isinstance(lo_i, Instruction) and _extract_hi_rodata_bytes(hi_i, lo_i, m.asm_data, 8) == b"\x41\xf0\x00\x00\x00\x00\x00\x00":
+            if (
+                isinstance(hi_i, Instruction)
+                and isinstance(lo_i, Instruction)
+                and _extract_hi_rodata_bytes(hi_i, lo_i, m.asm_data, 8)
+                == b"\x41\xf0\x00\x00\x00\x00\x00\x00"
+            ):
                 to_f32 = True
             else:
                 m = None
@@ -517,7 +522,10 @@ class GccUtfDoublePattern(AsmPattern):
             if m is not None:
                 hi_i, lo_i = m.body[4], m.body[5]
                 assert isinstance(hi_i, Instruction) and isinstance(lo_i, Instruction)
-                if _extract_hi_rodata_bytes(hi_i, lo_i, m.asm_data, 8) != b"\x41\xf0\x00\x00\x00\x00\x00\x00":
+                if (
+                    _extract_hi_rodata_bytes(hi_i, lo_i, m.asm_data, 8)
+                    != b"\x41\xf0\x00\x00\x00\x00\x00\x00"
+                ):
                     m = None
 
         if m is None:
@@ -537,7 +545,8 @@ class GccUtfDoublePattern(AsmPattern):
                     or any(r in bad_regs for r in ds_cand.outputs + ds_cand.inputs)
                     or not isinstance(hi_i, Instruction)
                     or not isinstance(lo_i, Instruction)
-                    or _extract_hi_rodata_bytes(hi_i, lo_i, m.asm_data, 8) != b"\x41\xf0\x00\x00\x00\x00\x00\x00"
+                    or _extract_hi_rodata_bytes(hi_i, lo_i, m.asm_data, 8)
+                    != b"\x41\xf0\x00\x00\x00\x00\x00\x00"
                 ):
                     m = None
                 else:
@@ -550,7 +559,10 @@ class GccUtfDoublePattern(AsmPattern):
                 assert isinstance(li_ins, Instruction)
                 val_arg = li_ins.args[1]
                 lit_ok = False
-                if isinstance(val_arg, AsmLiteral) and abs(float(val_arg.value) - 4294967296.0) < 1.0:
+                if (
+                    isinstance(val_arg, AsmLiteral)
+                    and abs(float(val_arg.value) - 4294967296.0) < 1.0
+                ):
                     lit_ok = True
                 elif isinstance(val_arg, AsmGlobalSymbol):
                     try:
@@ -566,7 +578,7 @@ class GccUtfDoublePattern(AsmPattern):
         r_reg = m.regs["r"]
         o_reg = m.regs["o"]
         cvt_op = "cvt.s.u.fictive" if to_f32 else "cvt.d.u.fictive"
-        repl_insns = [
+        repl_insns: List[Union[AsmInstruction, Instruction]] = [
             AsmInstruction("mtc1", [r_reg, o_reg]),
             AsmInstruction(cvt_op, [o_reg, o_reg]),
         ]
@@ -705,7 +717,9 @@ class GccFtuSinglePattern(AsmPattern):
         if m.regs["x"] == m.regs["t"] or m.regs["o"] == m.regs["v"]:
             return None
 
-        repl = [AsmInstruction("cvt.u.s.fictive", [m.regs["o"], m.regs["x"]])]
+        repl: List[Union[AsmInstruction, Instruction]] = [
+            AsmInstruction("cvt.u.s.fictive", [m.regs["o"], m.regs["x"]])
+        ]
         if tail_ins is not None:
             repl.append(tail_ins)
         if is_ret:
@@ -797,7 +811,18 @@ class GccFtuDoublePattern(AsmPattern):
     @staticmethod
     def _is_hoisted_signbit(matcher: AsmMatcher, v_reg: Register) -> bool:
         saw_init = False
-        is_callee_saved = v_reg.register_name in ("s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "fp")
+        is_callee_saved = v_reg.register_name in (
+            "s0",
+            "s1",
+            "s2",
+            "s3",
+            "s4",
+            "s5",
+            "s6",
+            "s7",
+            "s8",
+            "fp",
+        )
         for idx, part in enumerate(matcher.input):
             if not isinstance(part, Instruction):
                 continue
@@ -869,7 +894,9 @@ class GccFtuDoublePattern(AsmPattern):
                     m = None
 
         if m is None:
-            m = matcher.try_match(self.pat_bc1tl_inline) or matcher.try_match(self.pat_bc1t_inline)
+            m = matcher.try_match(self.pat_bc1tl_inline) or matcher.try_match(
+                self.pat_bc1t_inline
+            )
 
         if m is None:
             return None
@@ -877,7 +904,10 @@ class GccFtuDoublePattern(AsmPattern):
         hi_i, lo_i = m.body[0], m.body[1]
         if not isinstance(hi_i, Instruction) or not isinstance(lo_i, Instruction):
             return None
-        if _extract_hi_rodata_bytes(hi_i, lo_i, m.asm_data, 8) != b"\x41\xe0\x00\x00\x00\x00\x00\x00":
+        if (
+            _extract_hi_rodata_bytes(hi_i, lo_i, m.asm_data, 8)
+            != b"\x41\xe0\x00\x00\x00\x00\x00\x00"
+        ):
             return None
 
         t_reg = m.regs["t"]
@@ -889,7 +919,9 @@ class GccFtuDoublePattern(AsmPattern):
         if mid_ins is not None:
             t_pair = {t_reg, other_f64_reg(t_reg)}
             x_pair = {x_reg, other_f64_reg(x_reg)}
-            if any(r in t_pair or r in x_pair for r in mid_ins.outputs + mid_ins.clobbers):
+            if any(
+                r in t_pair or r in x_pair for r in mid_ins.outputs + mid_ins.clobbers
+            ):
                 return None
         if is_hoisted and not self._is_hoisted_signbit(matcher, v_reg):
             return None
@@ -1676,9 +1708,12 @@ class MipsArch(Arch):
             outputs = [args[1]]
             eval_fn = lambda s, a: s.set_reg(
                 a.reg_ref(1),
-                as_type(a.reg(0), Type.reg32(likely_float=True), True)
-                if s.stack_info.global_info.target.platform != Target.PlatformEnum.MIPSEE
-                else a.reg(0),
+                (
+                    as_type(a.reg(0), Type.reg32(likely_float=True), True)
+                    if s.stack_info.global_info.target.platform
+                    != Target.PlatformEnum.MIPSEE
+                    else a.reg(0)
+                ),
             )
         elif mnemonic in cls.instrs_destination_first:
             assert isinstance(args[0], Register)

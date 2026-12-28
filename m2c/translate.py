@@ -377,11 +377,7 @@ class StackInfo:
         return self.param_names.get(loc)
 
     def add_local_var(self, var: LocalVar) -> None:
-        if (
-            var.path is not None
-            and len(var.path) > 2
-            and isinstance(var.path[1], str)
-        ):
+        if var.path is not None and len(var.path) > 2 and isinstance(var.path[1], str):
             sp_type = self.stack_pointer_type
             target = sp_type.get_pointer_target() if sp_type is not None else None
             stack_struct = (
@@ -1329,9 +1325,10 @@ class BinaryOp(Condition):
                         if inc_ptr.type.is_array()
                         else inc_ptr.type.get_pointer_target()
                     )
-                    if (
-                        inc_ptr.type.is_pointer_or_array()
-                        and (inc_t is None or inc_t.is_void() or inc_t.get_size_bytes() is None)
+                    if inc_ptr.type.is_pointer_or_array() and (
+                        inc_t is None
+                        or inc_t.is_void()
+                        or inc_t.get_size_bytes() is None
                     ):
                         inc_ptr_s = inc_ptr.format(fmt)
                         if _is_c_float_type(_declared_c_type(inc_ptr, fmt)):
@@ -1386,23 +1383,29 @@ class BinaryOp(Condition):
                                 lhs_str = f"M2C_BITWISE(s32, {lhs_str})"
                             rhs_str = off_e.format(fmt)
                             if "[" in ptr_t_str or "(" in ptr_t_str:
-                                return f"((unsigned char *){lhs_str} {self.op} {rhs_str})"
+                                return (
+                                    f"((unsigned char *){lhs_str} {self.op} {rhs_str})"
+                                )
                             return f"(({ptr_t_str})((unsigned char *){lhs_str} {self.op} {rhs_str}))"
                     else:
                         off_uw = late_unwrap(off_e)
                         if (
                             isinstance(off_uw, BinaryOp)
                             and off_uw.op == "*"
-                            and isinstance(late_unwrap(off_uw.right), Literal)
-                            and late_unwrap(off_uw.right).value == target_size
+                            and isinstance(
+                                (scaled_right := late_unwrap(off_uw.right)), Literal
+                            )
+                            and scaled_right.value == target_size
                         ):
                             left_expr = ptr_e
                             right_expr = off_uw.left
                         elif (
                             isinstance(off_uw, BinaryOp)
                             and off_uw.op == "*"
-                            and isinstance(late_unwrap(off_uw.left), Literal)
-                            and late_unwrap(off_uw.left).value == target_size
+                            and isinstance(
+                                (scaled_left := late_unwrap(off_uw.left)), Literal
+                            )
+                            and scaled_left.value == target_size
                         ):
                             left_expr = ptr_e
                             right_expr = off_uw.right
@@ -1414,7 +1417,9 @@ class BinaryOp(Condition):
                             if swapped:
                                 pass
                             if "[" in ptr_t_str or "(" in ptr_t_str:
-                                return f"((unsigned char *){lhs_str} {self.op} {rhs_str})"
+                                return (
+                                    f"((unsigned char *){lhs_str} {self.op} {rhs_str})"
+                                )
                             return f"(({ptr_t_str})((unsigned char *){lhs_str} {self.op} {rhs_str}))"
 
         # For commutative, left-associative operations, strip unnecessary parentheses.
@@ -1571,12 +1576,18 @@ class Cast(Expression):
                 inner_u = late_unwrap(self.expr)
                 t_bits = self.type.get_size_bits() or (
                     32
-                    if (self.type.is_int() or self.type.is_pointer() or self.type.is_float())
+                    if (
+                        self.type.is_int()
+                        or self.type.is_pointer()
+                        or self.type.is_float()
+                    )
                     else 0
                 )
                 if self.type.is_float() and isinstance(inner_u, Literal):
                     if t_bits == 32:
-                        fv = struct.unpack(">f", struct.pack(">I", inner_u.value & 0xFFFFFFFF))[0]
+                        fv = struct.unpack(
+                            ">f", struct.pack(">I", inner_u.value & 0xFFFFFFFF)
+                        )[0]
                         if math.isfinite(fv):
                             return Literal(
                                 inner_u.value & 0xFFFFFFFF, type=Type.f32()
@@ -1601,7 +1612,9 @@ class Cast(Expression):
                 if t_bits in (32, 64) and inner_bits == t_bits:
                     inner_s = self.expr.format(fmt)
                     t_s = self.type.format(fmt)
-                    if isinstance(inner_u, StructAccess) and inner_s.startswith("M2C_FIELD("):
+                    if isinstance(inner_u, StructAccess) and inner_s.startswith(
+                        "M2C_FIELD("
+                    ):
                         sv = late_unwrap(inner_u.struct_var)
                         return (
                             f"M2C_FIELD({sv.format(fmt)}, "
@@ -1611,7 +1624,14 @@ class Cast(Expression):
                     if (
                         isinstance(
                             inner_u,
-                            (ArrayAccess, StructAccess, GlobalSymbol, LocalVar, Var, PassedInArg),
+                            (
+                                ArrayAccess,
+                                StructAccess,
+                                GlobalSymbol,
+                                LocalVar,
+                                Var,
+                                PassedInArg,
+                            ),
                         )
                         and not (
                             isinstance(inner_u, GlobalSymbol)
@@ -1623,7 +1643,9 @@ class Cast(Expression):
                         return f"(*({t_s} *) &({inner_s}))"
                 if _is_c_float_type(self.type) and _expr_c_is_pointer(inner_u):
                     return f"M2C_BITWISE({self.type.format(fmt)}, (s32)({self.expr.format(fmt)}))"
-                if self.type.is_pointer_or_array() and _is_c_float_type(_declared_c_type(inner_u, fmt)):
+                if self.type.is_pointer_or_array() and _is_c_float_type(
+                    _declared_c_type(inner_u, fmt)
+                ):
                     return f"({self.type.format(fmt)}) M2C_BITWISE(s32, {self.expr.format(fmt)})"
                 return f"M2C_BITWISE({self.type.format(fmt)}, {self.expr.format(fmt)})"
             return f"(bitwise {self.type.format(fmt)}) {self.expr.format(fmt)}"
@@ -1667,7 +1689,14 @@ class Cast(Expression):
                 and _is_c_float_type(_declared_c_type(inner_u, fmt))
                 and isinstance(
                     inner_u,
-                    (ArrayAccess, StructAccess, GlobalSymbol, LocalVar, Var, PassedInArg),
+                    (
+                        ArrayAccess,
+                        StructAccess,
+                        GlobalSymbol,
+                        LocalVar,
+                        Var,
+                        PassedInArg,
+                    ),
                 )
             ):
                 return f"(*({self.type.format(fmt)} *) &({self.expr.format(fmt)}))"
@@ -1703,7 +1732,11 @@ class FuncCall(Expression):
         # TODO: The function type may have a different number of params than it had
         # when the FuncCall was created. Should we warn that there may be the wrong
         # number of arguments at this callsite?
-        if fmt.valid_syntax and fn_sig is not None and not fn_sig.has_mismatched_call_arity:
+        if (
+            fmt.valid_syntax
+            and fn_sig is not None
+            and not fn_sig.has_mismatched_call_arity
+        ):
             arg_strs: List[str] = []
             for i, arg in enumerate(self.args):
                 arg_s = format_expr(arg, fmt)
@@ -1743,7 +1776,9 @@ class LocalVar(Expression):
         elif len(self.path) > 2 and isinstance(self.path[1], str):
             sp_type = self.stack_info.stack_pointer_type
             target = sp_type.get_pointer_target() if sp_type is not None else None
-            stack_struct = target.get_struct_declaration() if target is not None else None
+            stack_struct = (
+                target.get_struct_declaration() if target is not None else None
+            )
             if stack_struct is not None:
                 for fld in stack_struct.fields:
                     if fld.name == self.path[1]:
@@ -1784,7 +1819,9 @@ class LocalVar(Expression):
                 next_off: Optional[int] = None
                 if self.stack_info is not None:
                     sp_type = self.stack_info.stack_pointer_type
-                    target = sp_type.get_pointer_target() if sp_type is not None else None
+                    target = (
+                        sp_type.get_pointer_target() if sp_type is not None else None
+                    )
                     stack_struct = (
                         target.get_struct_declaration() if target is not None else None
                     )
@@ -1793,9 +1830,14 @@ class LocalVar(Expression):
                             if fld.offset > self.value:
                                 next_off = fld.offset
                                 break
-                    if next_off is None and self.stack_info.allocated_stack_size > self.value:
+                    if (
+                        next_off is None
+                        and self.stack_info.allocated_stack_size > self.value
+                    ):
                         next_off = self.stack_info.allocated_stack_size
-                slot_bytes = (next_off - self.value) if next_off is not None else elem_size
+                slot_bytes = (
+                    (next_off - self.value) if next_off is not None else elem_size
+                )
                 count = max(1, slot_bytes // elem_size)
                 return Type.array(elem_type, count).to_decl(self.path[1], fmt)
         return self.type.to_decl(self.path[1], fmt)
@@ -1963,12 +2005,21 @@ class StructAccess(Expression):
             if _declared_c_type(var, fmt).is_float():
                 if isinstance(
                     var,
-                    (ArrayAccess, StructAccess, GlobalSymbol, LocalVar, Var, PassedInArg),
+                    (
+                        ArrayAccess,
+                        StructAccess,
+                        GlobalSymbol,
+                        LocalVar,
+                        Var,
+                        PassedInArg,
+                    ),
                 ):
                     var_s = f"(*(s32 *) &({var_s}))"
                 else:
                     var_s = f"M2C_BITWISE(s32, {var_s})"
-            return f"M2C_FIELD({var_s}, {Type.ptr(self.type).format(fmt)}, {offset_str})"
+            return (
+                f"M2C_FIELD({var_s}, {Type.ptr(self.type).format(fmt)}, {offset_str})"
+            )
         else:
             prefix = "unk" + ("_" if fmt.coding_style.unknown_underscore else "")
             field_path = [0, prefix + format_hex(self.offset)]
@@ -2001,7 +2052,14 @@ class StructAccess(Expression):
                 if _declared_c_type(var, fmt).is_float():
                     if isinstance(
                         var,
-                        (ArrayAccess, StructAccess, GlobalSymbol, LocalVar, Var, PassedInArg),
+                        (
+                            ArrayAccess,
+                            StructAccess,
+                            GlobalSymbol,
+                            LocalVar,
+                            Var,
+                            PassedInArg,
+                        ),
                     ):
                         var_s = f"(*(s32 *) &({var_s}))"
                     else:
@@ -2033,7 +2091,11 @@ def _c_pointer_target(expr: Expression) -> Optional[Type]:
         right = late_unwrap(expr.right)
         if left.type.is_pointer_or_array() and not right.type.is_pointer_or_array():
             return _c_pointer_target(left)
-        if expr.op == "+" and right.type.is_pointer_or_array() and not left.type.is_pointer_or_array():
+        if (
+            expr.op == "+"
+            and right.type.is_pointer_or_array()
+            and not left.type.is_pointer_or_array()
+        ):
             return _c_pointer_target(right)
         return None
     t = expr.type
@@ -2071,8 +2133,10 @@ def _declared_c_type(expr: Expression, fmt: Formatter) -> Type:
     return expr.type
 
 
-def _expr_c_is_pointer(expr: Expression) -> bool:
+def _expr_c_is_pointer(expr: Union[Expression, Var]) -> bool:
     """Return True if `expr` will have a pointer/array type in formatted C."""
+    if isinstance(expr, Var):
+        return expr.type.is_pointer_or_array()
     expr = late_unwrap(expr)
     if isinstance(expr, AddressOf):
         return True
@@ -2111,7 +2175,12 @@ def _is_valid_c_deref_expr(expr: Expression) -> bool:
                 if pt is None or not pt.is_pointer_or_array():
                     return False
                 pt2 = pt.get_array()[0] if pt.is_array() else pt.get_pointer_target()
-                if pt2 is None or pt2.is_void() or pt2.is_function() or pt2.get_size_bytes() is None:
+                if (
+                    pt2 is None
+                    or pt2.is_void()
+                    or pt2.is_function()
+                    or pt2.get_size_bytes() is None
+                ):
                     return False
                 return True
             # Otherwise inner formats as M2C_FIELD(..., T *, 0) whose C type is expr.type
@@ -2121,9 +2190,17 @@ def _is_valid_c_deref_expr(expr: Expression) -> bool:
         if expr.op == "+":
             l_ptr = _is_valid_c_deref_expr(left)
             r_ptr = _is_valid_c_deref_expr(right)
-            if l_ptr and not right.type.is_pointer_or_array() and not right.type.is_float():
+            if (
+                l_ptr
+                and not right.type.is_pointer_or_array()
+                and not right.type.is_float()
+            ):
                 return True
-            if r_ptr and not left.type.is_pointer_or_array() and not left.type.is_float():
+            if (
+                r_ptr
+                and not left.type.is_pointer_or_array()
+                and not left.type.is_float()
+            ):
                 return True
             return False
         if expr.op == "-":
@@ -3245,7 +3322,9 @@ class InstrArgs:
                 if base_meta.inherited:
                     self.regs.read_inherited.add(raw.base)
             hi_ref = parse_symbol_ref(raw.addend.argument)
-            if hi_ref is not None and self._is_pure_hi_base(self.regs.get_raw(raw.base), hi_ref):
+            if hi_ref is not None and self._is_pure_hi_base(
+                self.regs.get_raw(raw.base), hi_ref
+            ):
                 return hi_ref
 
         ret = strip_macros(raw)
@@ -3428,7 +3507,11 @@ def fold_bool_bitwise(expr: Expression) -> Expression:
     if isinstance(expr, BinaryOp):
         left = fold_bool_bitwise(expr.left)
         right = fold_bool_bitwise(expr.right)
-        if expr.op in ("&", "|") and _is_pure_bool_cmp(left) and _is_pure_bool_cmp(right):
+        if (
+            expr.op in ("&", "|")
+            and _is_pure_bool_cmp(left)
+            and _is_pure_bool_cmp(right)
+        ):
             new_op = "&&" if expr.op == "&" else "||"
             return BinaryOp(left=left, op=new_op, right=right, type=Type.boolean())
         return BinaryOp(left=left, op=expr.op, right=right, type=expr.type)
@@ -3506,7 +3589,9 @@ def format_assignment(
                                 type=rhs_uw.type,
                                 elide_cast=rhs_uw.elide_cast,
                             )
-                            return f"{dest_str} {source.op}= {format_expr(scaled, fmt)};"
+                            return (
+                                f"{dest_str} {source.op}= {format_expr(scaled, fmt)};"
+                            )
                         rhs_str = format_expr(rhs_uw, fmt)
                         if "[" in ptr_t_str or "(" in ptr_t_str:
                             return f"{dest_str} = ((unsigned char *){dest_str} {source.op} {rhs_str});"
@@ -3514,17 +3599,25 @@ def format_assignment(
                     if (
                         isinstance(rhs_uw, BinaryOp)
                         and rhs_uw.op == "*"
-                        and isinstance(late_unwrap(rhs_uw.right), Literal)
-                        and late_unwrap(rhs_uw.right).value == target_size
+                        and isinstance(
+                            (scaled_right := late_unwrap(rhs_uw.right)), Literal
+                        )
+                        and scaled_right.value == target_size
                     ):
-                        return f"{dest_str} {source.op}= {format_expr(rhs_uw.left, fmt)};"
+                        return (
+                            f"{dest_str} {source.op}= {format_expr(rhs_uw.left, fmt)};"
+                        )
                     if (
                         isinstance(rhs_uw, BinaryOp)
                         and rhs_uw.op == "*"
-                        and isinstance(late_unwrap(rhs_uw.left), Literal)
-                        and late_unwrap(rhs_uw.left).value == target_size
+                        and isinstance(
+                            (scaled_left := late_unwrap(rhs_uw.left)), Literal
+                        )
+                        and scaled_left.value == target_size
                     ):
-                        return f"{dest_str} {source.op}= {format_expr(rhs_uw.right, fmt)};"
+                        return (
+                            f"{dest_str} {source.op}= {format_expr(rhs_uw.right, fmt)};"
+                        )
                     rhs_str = format_expr(rhs_uw, fmt)
                     if "[" in ptr_t_str or "(" in ptr_t_str:
                         return f"{dest_str} = ((unsigned char *){dest_str} {source.op} {rhs_str});"
@@ -3544,7 +3637,14 @@ def format_assignment(
                     ft_s = ft.format(fmt)
                     if isinstance(
                         dest,
-                        (ArrayAccess, StructAccess, GlobalSymbol, LocalVar, Var, PassedInArg),
+                        (
+                            ArrayAccess,
+                            StructAccess,
+                            GlobalSymbol,
+                            LocalVar,
+                            Var,
+                            PassedInArg,
+                        ),
                     ):
                         return f"(*({ft_s} *) &({dest_s})) {source.op}= {format_expr(rhs, fmt)};"
                     return f"{dest_s} = ({dst_decl_t.format(fmt)}) M2C_BITWISE(s32, M2C_BITWISE({ft_s}, (s32)({dest_s})) {source.op} {format_expr(rhs, fmt)});"
@@ -3567,7 +3667,9 @@ def format_assignment(
         ):
             return f"; /* {dest.format(fmt)} = {source.c_symbol_name}; */"
         src_t = _declared_c_type(source, fmt)
-        dst_t = _declared_c_type(dest, fmt) if isinstance(dest, Expression) else dest.type
+        dst_t = (
+            _declared_c_type(dest, fmt) if isinstance(dest, Expression) else dest.type
+        )
         if dst_t.is_pointer_or_array() and src_t.is_float():
             dest_s = dest.format(fmt)
             if isinstance(
@@ -4493,13 +4595,10 @@ class NodeState:
             cur = dom
 
         parents = self.node.parents
-        if (
-            len(parents) >= 2
-            and all(
-                p.block.block_info is not None
-                and (isinstance(p, BasicNode) or p == self.node.immediate_dominator)
-                for p in parents
-            )
+        if len(parents) >= 2 and all(
+            p.block.block_info is not None
+            and (isinstance(p, BasicNode) or p == self.node.immediate_dominator)
+            for p in parents
         ):
             parent_vals: List[Expression] = []
             for p in parents:
@@ -4521,7 +4620,9 @@ class NodeState:
             for p, val_p in zip(parents, parent_vals):
                 phi_var.type.unify(val_p.type)
                 val_p.use()
-                get_block_info(p).to_write.append(StoreStmt(source=val_p, dest=phi_expr))
+                get_block_info(p).to_write.append(
+                    StoreStmt(source=val_p, dest=phi_expr)
+                )
             return phi_expr
         return None
 
@@ -4603,7 +4704,9 @@ class NodeState:
                         dom_arg.use()
                         expr = dom_arg
                     else:
-                        expr = ErrorExpr(f"Unable to find stack arg {offset:#x} in block")
+                        expr = ErrorExpr(
+                            f"Unable to find stack arg {offset:#x} in block"
+                        )
             func_args.append(
                 CommentExpr.wrap(as_type(expr, slot.type, True), prefix=slot.comment)
             )

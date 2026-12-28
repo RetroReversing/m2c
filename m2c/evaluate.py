@@ -246,22 +246,26 @@ def handle_and(left: Expression, right: Expression) -> Expression:
             isinstance(uw_m, BinaryOp)
             and uw_m.op == ">>"
             and not uw_m.left.type.is_unsigned()
-            and isinstance(early_unwrap_ints(uw_m.right), Literal)
-            and early_unwrap_ints(uw_m.right).value == 31
+            and isinstance((shift := early_unwrap_ints(uw_m.right)), Literal)
+            and shift.value == 31
         ):
             return None
         uw_x = early_unwrap_ints(x_expr)
         uw_base = early_unwrap_ints(uw_m.left)
         if isinstance(uw_base, UnaryOp) and uw_base.op == "~":
             inner = early_unwrap_ints(uw_base.expr)
-            if isinstance(inner, BinaryOp) and inner.op == "|" and early_unwrap_ints(inner.right) == Literal(0):
+            if (
+                isinstance(inner, BinaryOp)
+                and inner.op == "|"
+                and early_unwrap_ints(inner.right) == Literal(0)
+            ):
                 inner = early_unwrap_ints(inner.left)
             if inner == uw_x:
                 return "max0"
         elif isinstance(uw_base, BinaryOp) and uw_base.op == "^":
             if (
-                isinstance(early_unwrap_ints(uw_base.right), Literal)
-                and early_unwrap_ints(uw_base.right).value in (-1, 0xFFFFFFFF)
+                isinstance((mask := early_unwrap_ints(uw_base.right)), Literal)
+                and mask.value in (-1, 0xFFFFFFFF)
                 and early_unwrap_ints(uw_base.left) == uw_x
             ):
                 return "max0"
@@ -299,7 +303,11 @@ def _extract_neg_cmp_mask(expr: Expression) -> Optional[Tuple[Condition, int]]:
             cmp_inner: Optional[Expression] = None
             if isinstance(ua, UnaryOp) and ua.op == "-":
                 cmp_inner = early_unwrap(ua.expr)
-            elif isinstance(ua, BinaryOp) and ua.op == "-" and early_unwrap_ints(ua.left) == Literal(0):
+            elif (
+                isinstance(ua, BinaryOp)
+                and ua.op == "-"
+                and early_unwrap_ints(ua.left) == Literal(0)
+            ):
                 cmp_inner = early_unwrap(ua.right)
             if isinstance(cmp_inner, BinaryOp) and cmp_inner.is_comparison():
                 return (cmp_inner, ub.value)
@@ -325,7 +333,9 @@ def handle_or(
         ub = early_unwrap_ints(b)
         if m is not None and isinstance(ub, Literal):
             cmp_e, k_val = m
-            return TernaryOp(cmp_e, Literal(k_val | ub.value), Literal(ub.value), type=Type.s32())
+            return TernaryOp(
+                cmp_e, Literal(k_val | ub.value), Literal(ub.value), type=Type.s32()
+            )
 
     if isinstance(left, Literal) and isinstance(right, Literal):
         if (((left.value & 0xFFFF) == 0 and (right.value & 0xFFFF0000) == 0)) or (
@@ -396,7 +406,9 @@ def handle_xor(left: Expression, right: Expression) -> Expression:
         ub = early_unwrap_ints(b)
         if m is not None and isinstance(ub, Literal):
             cmp_e, k_val = m
-            return TernaryOp(cmp_e, Literal(k_val ^ ub.value), Literal(ub.value), type=Type.s32())
+            return TernaryOp(
+                cmp_e, Literal(k_val ^ ub.value), Literal(ub.value), type=Type.s32()
+            )
     return BinaryOp.int(left=left, op="^", right=right)
 
 
@@ -411,7 +423,9 @@ def handle_addi_mips(args: InstrArgs) -> Expression:
     raw_imm = args.raw_arg(2)
     if isinstance(raw_imm, Macro) and raw_imm.macro_name in ("lo", "l"):
         lo_ref = parse_symbol_ref(raw_imm.argument)
-        if lo_ref is not None and InstrArgs._is_pure_hi_base(args.regs.get_raw(source_reg), lo_ref):
+        if lo_ref is not None and InstrArgs._is_pure_hi_base(
+            args.regs.get_raw(source_reg), lo_ref
+        ):
             sym = args.stack_info.global_info.address_of_gsym(lo_ref.sym.symbol_name)
             return add_imm(output_reg, sym, Literal(lo_ref.offset), args)
 
@@ -433,8 +447,8 @@ def handle_addi(
 ) -> Expression:
     if (
         args.count() >= 3
-        and isinstance(args.raw_arg(2), Macro)
-        and args.raw_arg(2).macro_name in ("lo", "l")
+        and isinstance((raw_imm := args.raw_arg(2)), Macro)
+        and raw_imm.macro_name in ("lo", "l")
     ):
         base_meta = args.regs.get_meta(source_reg)
         if base_meta is not None:

@@ -59,14 +59,11 @@ def _has_kreg(ins: Instruction) -> bool:
 
 def _has_odd_single_fpr(ins: Instruction) -> bool:
     if not (
-        ins.mnemonic == "lwc1"
-        or ins.mnemonic == "swc1"
-        or ins.mnemonic.endswith(".s")
+        ins.mnemonic == "lwc1" or ins.mnemonic == "swc1" or ins.mnemonic.endswith(".s")
     ):
         return False
     return any(
-        isinstance(arg, Register) and arg.register_name in _ODD_FPRS
-        for arg in ins.args
+        isinstance(arg, Register) and arg.register_name in _ODD_FPRS for arg in ins.args
     )
 
 
@@ -116,10 +113,7 @@ def detect_mips_compiler(functions: List[Function]) -> CompilerDetection:
                     mtc1_nop += 1
             elif mn in ("trunc.w.s", "trunc.w.d"):
                 trunc_total += 1
-                if any(
-                    insns[j].mnemonic == "cfc1"
-                    for j in range(max(0, i - 4), i)
-                ):
+                if any(insns[j].mnemonic == "cfc1" for j in range(max(0, i - 4), i)):
                     trunc_cfc1 += 1
             elif mn in ("lwc1", "ldc1") and len(ins.args) == 2:
                 addr = ins.args[1]

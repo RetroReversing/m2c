@@ -319,8 +319,14 @@ class Type:
             and (kind & TypeData.K_FLOAT) != 0
             and size_bits in (32, 64)
             and (
-                (x.likely_kind == TypeData.K_FLOAT and (y.likely_kind & TypeData.K_INTPTR) != 0)
-                or (y.likely_kind == TypeData.K_FLOAT and (x.likely_kind & TypeData.K_INTPTR) != 0)
+                (
+                    x.likely_kind == TypeData.K_FLOAT
+                    and (y.likely_kind & TypeData.K_INTPTR) != 0
+                )
+                or (
+                    y.likely_kind == TypeData.K_FLOAT
+                    and (x.likely_kind & TypeData.K_INTPTR) != 0
+                )
             )
         ):
             likely_kind = TypeData.K_FLOAT

@@ -17,7 +17,7 @@ def _default_opts() -> Options:
 
 def _named_io(text: str) -> io.StringIO:
     buf = io.StringIO(text)
-    buf.name = "test.s"  # type: ignore[attr-defined]
+    buf.name = "test.s"
     return buf
 
 
@@ -225,7 +225,19 @@ extern void helper_fn(f32 *);
         with tempfile.TemporaryDirectory(prefix="m2c_w30_hi_") as td:
             cp = Path(td) / "ctx.c"
             cp.write_text(ctx, encoding="utf-8")
-            out = _run_m2c(asm, ["--target", "mips-gcc-c", "--valid-syntax", "--no-unk-inference", "--globals", "none", "--context", str(cp)])
+            out = _run_m2c(
+                asm,
+                [
+                    "--target",
+                    "mips-gcc-c",
+                    "--valid-syntax",
+                    "--no-unk-inference",
+                    "--globals",
+                    "none",
+                    "--context",
+                    str(cp),
+                ],
+            )
         self.assertIn("symB = symA;", out)
         self.assertIn("helper_fn(&symC);", out)
         self.assertNotIn("M2C_FIELD", out)
@@ -249,7 +261,19 @@ glabel stride_fn
         with tempfile.TemporaryDirectory(prefix="m2c_w30_st_") as td:
             cp = Path(td) / "ctx.c"
             cp.write_text(ctx, encoding="utf-8")
-            out = _run_m2c(asm, ["--target", "mips-gcc-c", "--valid-syntax", "--no-unk-inference", "--globals", "none", "--context", str(cp)])
+            out = _run_m2c(
+                asm,
+                [
+                    "--target",
+                    "mips-gcc-c",
+                    "--valid-syntax",
+                    "--no-unk-inference",
+                    "--globals",
+                    "none",
+                    "--context",
+                    str(cp),
+                ],
+            )
         self.assertIn("+= 0x22;", out)
         self.assertNotIn("+= 0x88;", out)
 
@@ -326,7 +350,9 @@ glabel dom_stk_fn
         with tempfile.TemporaryDirectory(prefix="m2c_w30_stk_") as td:
             cp = Path(td) / "ctx.c"
             cp.write_text(ctx, encoding="utf-8")
-            out = _run_m2c(asm, ["--target", "mips-gcc-c", "--valid-syntax", "--context", str(cp)])
+            out = _run_m2c(
+                asm, ["--target", "mips-gcc-c", "--valid-syntax", "--context", str(cp)]
+            )
         self.assertNotIn("Unable to find stack arg", out)
 
     def test_wave30_trivial_return_collapse(self) -> None:
@@ -405,7 +431,18 @@ glabel synth_fn
   jr $ra
   swc1 $f0, 0x14($a0)
 """
-        out = _run_m2c(asm, ["--target", "mips-gcc-c", "--valid-syntax", "--no-unk-inference", "--globals", "none", "--synth-structs"])
+        out = _run_m2c(
+            asm,
+            [
+                "--target",
+                "mips-gcc-c",
+                "--valid-syntax",
+                "--no-unk-inference",
+                "--globals",
+                "none",
+                "--synth-structs",
+            ],
+        )
         self.assertIn("typedef struct M2cAutoStruct_synth_fn_arg0", out)
         self.assertIn("arg0->f_0x14", out)
         self.assertNotIn("M2C_FIELD", out)
@@ -696,6 +733,7 @@ glabel pol_swap
         from m2c.options import Formatter
         from m2c.translate import BinaryOp, GlobalSymbol, Literal, UnaryOp
         from m2c.types import Type
+
         fmt = Formatter(valid_syntax=True, fold_gcc_bool_bitwise=True)
         sym_e = GlobalSymbol("g_flags", Type.s32())
         neg_c = UnaryOp("!", BinaryOp.int(sym_e, "&", Literal(4)), Type.boolean())
@@ -751,11 +789,21 @@ glabel byte_scale_fn
         )
         out = _run_m2c(
             asm,
-            ["--target", "mips-gcc-c", "--valid-syntax", "--no-unk-inference", "--globals", "none"],
+            [
+                "--target",
+                "mips-gcc-c",
+                "--valid-syntax",
+                "--no-unk-inference",
+                "--globals",
+                "none",
+            ],
             context=ctx,
         )
         self.assertIn("(unsigned char *)&tbl_s16", out)
-        self.assertRegex(out, r"\(s32 \*\)\(\(unsigned char \*\)&tbl_s32|\(\(s32 \*\)\(\(unsigned char \*\)&tbl_s32")
+        self.assertRegex(
+            out,
+            r"\(s32 \*\)\(\(unsigned char \*\)&tbl_s32|\(\(s32 \*\)\(\(unsigned char \*\)&tbl_s32",
+        )
         self.assertIn("arg2[arg1]", out)
         self.assertNotIn("(arg1 * 4)", out)
 
@@ -768,7 +816,14 @@ glabel ptr_scale_ret
         ctx_ptr = "typedef int s32;\ns32 *ptr_scale_ret(s32 *, s32);\n"
         out_ptr = _run_m2c(
             asm_ptr,
-            ["--target", "mips-gcc-c", "--valid-syntax", "--no-unk-inference", "--globals", "none"],
+            [
+                "--target",
+                "mips-gcc-c",
+                "--valid-syntax",
+                "--no-unk-inference",
+                "--globals",
+                "none",
+            ],
             context=ctx_ptr,
         )
         self.assertIn("&arg0[arg1]", out_ptr)
@@ -813,7 +868,15 @@ glabel ro_two
 """
         out = _run_m2c(
             asm,
-            ["--target", "mips-gcc-c", "--valid-syntax", "--no-unk-inference", "--globals", "none", "--synth-structs"],
+            [
+                "--target",
+                "mips-gcc-c",
+                "--valid-syntax",
+                "--no-unk-inference",
+                "--globals",
+                "none",
+                "--synth-structs",
+            ],
         )
         self.assertIn("f32 f_0x0;", out)
         self.assertIn("f32 f_0x10;", out)
@@ -878,7 +941,14 @@ glabel hi_ret_and_lval
         )
         out = _run_m2c(
             asm,
-            ["--target", "mips-gcc-c", "--valid-syntax", "--no-unk-inference", "--globals", "none"],
+            [
+                "--target",
+                "mips-gcc-c",
+                "--valid-syntax",
+                "--no-unk-inference",
+                "--globals",
+                "none",
+            ],
             context=ctx,
         )
         self.assertIn("f32 hi_ret_and_lval(", out)
@@ -1024,11 +1094,15 @@ glabel ro_stack_vec
         fmt = Formatter(valid_syntax=True)
         # Offset-0 deref of s32 sum or void * must emit M2C_FIELD, not bare `*`
         v_int = GlobalSymbol("x_int", Type.s32())
-        sa_int = StructAccess(v_int, 0, target_size=2, field_path=[0], stack_info=None, type=Type.u16())
+        sa_int = StructAccess(
+            v_int, 0, target_size=2, field_path=[0], stack_info=None, type=Type.u16()
+        )
         self.assertEqual(sa_int.format(fmt), "M2C_FIELD(x_int, u16 *, 0)")
 
         v_voidp = GlobalSymbol("p_void", Type.ptr())
-        sa_void = StructAccess(v_voidp, 0, target_size=4, field_path=[0], stack_info=None, type=Type.s32())
+        sa_void = StructAccess(
+            v_voidp, 0, target_size=4, field_path=[0], stack_info=None, type=Type.s32()
+        )
         self.assertEqual(sa_void.format(fmt), "M2C_FIELD(p_void, s32 *, 0)")
 
         # ptr + ptr and ptr & mask must cast to valid C
@@ -1045,19 +1119,33 @@ glabel ro_stack_vec
 
         # float <-> pointer reinterpret / explicit casts must not directly cast ptr <-> float
         g_sym = GlobalSymbol("g_val", Type.s32())
-        c_p2f = Cast(AddressOf(g_sym, Type.ptr(Type.s32())), Type.f32(), reinterpret=True, silent=False)
+        c_p2f = Cast(
+            AddressOf(g_sym, Type.ptr(Type.s32())),
+            Type.f32(),
+            reinterpret=True,
+            silent=False,
+        )
         self.assertEqual(c_p2f.format(fmt), "M2C_BITWISE(f32, (s32)(&g_val))")
 
-        c_p2d = Cast(AddressOf(g_sym, Type.ptr(Type.s32())), Type.f64(), reinterpret=False, silent=False)
+        c_p2d = Cast(
+            AddressOf(g_sym, Type.ptr(Type.s32())),
+            Type.f64(),
+            reinterpret=False,
+            silent=False,
+        )
         self.assertEqual(c_p2d.format(fmt), "(f64) (s32) (&g_val)")
 
         # SecondF64Half emits valid C under --valid-syntax
-        self.assertEqual(SecondF64Half().format(fmt), "M2C_ERROR(/* second half of f64 */)")
+        self.assertEqual(
+            SecondF64Half().format(fmt), "M2C_ERROR(/* second half of f64 */)"
+        )
 
         # Dead saved_reg_* assignment is elided as a null statement
         saved = GlobalSymbol("saved_reg_s7", Type.s32())
         dst = GlobalSymbol("var_s7", Type.s32())
-        self.assertEqual(format_assignment(dst, saved, fmt), "; /* var_s7 = saved_reg_s7; */")
+        self.assertEqual(
+            format_assignment(dst, saved, fmt), "; /* var_s7 = saved_reg_s7; */"
+        )
 
     def test_valid_syntax_bare_sp_and_mismatched_extern_arity(self) -> None:
         asm = """
@@ -1126,9 +1214,11 @@ glabel saved_phi
             num_cases=2,
             is_irregular=True,
         )
+
         # Dummy context with 1 switch so to_comment returns None
         class _DummyCtx:
             switch_nodes = {None: 0}
+
         sw = SwitchStatement(ctrl, Body(False, []), SwitchIndex(_DummyCtx(), None))  # type: ignore[arg-type]
         self.assertIn("switch ((s32)(arg2))", sw.format(fmt))
 

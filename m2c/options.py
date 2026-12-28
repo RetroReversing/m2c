@@ -198,6 +198,8 @@ class Options:
     backwards_bss: bool
     disable_gc: bool
     union_field_overrides: Dict[str, str]
+    detect_compiler: bool = False
+    synth_structs: bool = False
 
     def formatter(self) -> Formatter:
         return Formatter(
@@ -208,6 +210,10 @@ class Options:
             valid_syntax=self.valid_syntax,
             descending_regs=self.descending_regs,
             backwards_bss=self.backwards_bss,
+            synth_structs=self.synth_structs,
+            fold_gcc_bool_bitwise=(
+                self.valid_syntax and self.target.compiler == Target.CompilerEnum.GCC
+            ),
         )
 
 
@@ -237,6 +243,9 @@ class Formatter:
     force_decimal: bool = False
     descending_regs: bool = False
     backwards_bss: bool = False
+    synth_structs: bool = False
+    fold_gcc_bool_bitwise: bool = False
+    used_bare_sp: bool = False
 
     def indent(self, line: str, indent: int = 0) -> str:
         return self.indent_step * max(indent + self.extra_indent, 0) + line

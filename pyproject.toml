@@ -14,10 +14,10 @@ readme = "README.md"
 dependencies = [
     "graphviz ~= 0.20.1",
 ]
-requires-python = ">= 3.8"
+requires-python = ">= 3.10"
 
 [project.urls]
-repository = "https://github.com/matt-kempster/m2c"
+repository = "https://github.com/RetroReversing/m2c"
 
 [project.scripts]
 m2c = "m2c.main:main"

@@ -295,7 +295,7 @@ void func_00401AA0(u32 arg0) {
     foo(arg0 / 10000000);
     foo(arg0 / 100000000);
     foo(arg0 >> 0x1E);
-    foo((u32) MULTU_HI(arg0, -3) >> 0x1E);
+    foo(arg0 / 1073741825);
     foo(arg0 / 2147483645);
     temp_hi_6 = arg0 / 1431655765;
     foo((u32) (temp_hi_6 + ((u32) (arg0 - temp_hi_6) >> 1)) >> 0x1E);
@@ -361,7 +361,7 @@ void func_00401FC4(u32 arg0) {
     foo(arg0 / 10000000);
     foo(arg0 / 100000000);
     foo(arg0 >> 0x1E);
-    foo((u32) MULTU_HI(arg0, -3) >> 0x1E);
+    foo(arg0 / 1073741825);
     foo(arg0 / 2147483645);
     temp_hi_6 = arg0 / 1431655765;
     foo((u32) (temp_hi_6 + ((u32) (arg0 - temp_hi_6) >> 1)) >> 0x1E);

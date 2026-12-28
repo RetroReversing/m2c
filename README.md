@@ -1,4 +1,14 @@
 # `m2c` Decompiler
+
+This is [RetroReversing’s fork](https://github.com/RetroReversing/m2c) of
+[matt-kempster/m2c](https://github.com/matt-kempster/m2c). It includes all eight
+commits from [fzurita’s `ijim-n64` branch](https://github.com/fzurita/m2c/tree/ijim-n64),
+through `77a3e92c3cfdfa80bb7db2dd172686f898a4a030`: MIPS/GCC translation,
+compiler detection, control-flow recovery, and valid-C output improvements.
+Original authorship and the GPL-3.0 license are preserved.
+
+For development, use Python 3.10 or newer, `uv sync --group dev`, then
+`uv run python run_tests.py`. Upstream remains the source for future updates.
 `m2c` ("*Machine code to C*") is a decompiler for 32-bit MIPS, ARM, PowerPC and SuperH assembly that produces C code, with partial support for C++.
 
 This project, initially named `mips_to_c`, has the goal to support decompilation projects, which aim to write source code that yields byte-identical output when compiled with a particular build system.

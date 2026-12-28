@@ -16,6 +16,7 @@ from .asm_instruction import (
     AsmGlobalSymbol,
     AsmLiteral,
     BinOp,
+    Macro,
     Register,
 )
 from .error import DecompFailure
@@ -56,6 +57,7 @@ from .translate import (
     as_uintish,
     early_unwrap,
     early_unwrap_ints,
+    parse_symbol_ref,
     var_for_expr,
 )
 from .types import (
@@ -237,6 +239,81 @@ def handle_lw(args: InstrArgs) -> Expression:
     return handle_load(args, type=Type.reg32(likely_float=False))
 
 
+def handle_and(left: Expression, right: Expression) -> Expression:
+    def _match_sign_mask(mask_expr: Expression, x_expr: Expression) -> Optional[str]:
+        uw_m = early_unwrap_ints(mask_expr)
+        if not (
+            isinstance(uw_m, BinaryOp)
+            and uw_m.op == ">>"
+            and not uw_m.left.type.is_unsigned()
+            and isinstance((shift := early_unwrap_ints(uw_m.right)), Literal)
+            and shift.value == 31
+        ):
+            return None
+        uw_x = early_unwrap_ints(x_expr)
+        uw_base = early_unwrap_ints(uw_m.left)
+        if isinstance(uw_base, UnaryOp) and uw_base.op == "~":
+            inner = early_unwrap_ints(uw_base.expr)
+            if (
+                isinstance(inner, BinaryOp)
+                and inner.op == "|"
+                and early_unwrap_ints(inner.right) == Literal(0)
+            ):
+                inner = early_unwrap_ints(inner.left)
+            if inner == uw_x:
+                return "max0"
+        elif isinstance(uw_base, BinaryOp) and uw_base.op == "^":
+            if (
+                isinstance((mask := early_unwrap_ints(uw_base.right)), Literal)
+                and mask.value in (-1, 0xFFFFFFFF)
+                and early_unwrap_ints(uw_base.left) == uw_x
+            ):
+                return "max0"
+        elif uw_base == uw_x:
+            return "min0"
+        return None
+
+    for cand_x, cand_mask in ((left, right), (right, left)):
+        kind = _match_sign_mask(cand_mask, cand_x)
+        if kind == "max0":
+            return TernaryOp(
+                BinaryOp.scmp(cand_x, "<", Literal(0)),
+                Literal(0),
+                cand_x,
+                type=Type.s32(),
+            )
+        if kind == "min0":
+            return TernaryOp(
+                BinaryOp.scmp(cand_x, "<", Literal(0)),
+                cand_x,
+                Literal(0),
+                type=Type.s32(),
+            )
+    return BinaryOp.int(left=left, op="&", right=right)
+
+
+def _extract_neg_cmp_mask(expr: Expression) -> Optional[Tuple[Condition, int]]:
+    uw = early_unwrap_ints(expr)
+    if not (isinstance(uw, BinaryOp) and uw.op == "&"):
+        return None
+    for a, b in ((uw.left, uw.right), (uw.right, uw.left)):
+        ua = early_unwrap_ints(a)
+        ub = early_unwrap_ints(b)
+        if isinstance(ub, Literal):
+            cmp_inner: Optional[Expression] = None
+            if isinstance(ua, UnaryOp) and ua.op == "-":
+                cmp_inner = early_unwrap(ua.expr)
+            elif (
+                isinstance(ua, BinaryOp)
+                and ua.op == "-"
+                and early_unwrap_ints(ua.left) == Literal(0)
+            ):
+                cmp_inner = early_unwrap(ua.right)
+            if isinstance(cmp_inner, BinaryOp) and cmp_inner.is_comparison():
+                return (cmp_inner, ub.value)
+    return None
+
+
 def handle_or(
     left: Expression, right: Expression, *, is_arm: bool = False
 ) -> Expression:
@@ -250,6 +327,15 @@ def handle_or(
         return right
     if isinstance(right, Literal) and right.value == 0:
         return left
+
+    for a, b in ((left, right), (right, left)):
+        m = _extract_neg_cmp_mask(a)
+        ub = early_unwrap_ints(b)
+        if m is not None and isinstance(ub, Literal):
+            cmp_e, k_val = m
+            return TernaryOp(
+                cmp_e, Literal(k_val | ub.value), Literal(ub.value), type=Type.s32()
+            )
 
     if isinstance(left, Literal) and isinstance(right, Literal):
         if (((left.value & 0xFFFF) == 0 and (right.value & 0xFFFF0000) == 0)) or (
@@ -315,6 +401,14 @@ def handle_xor(left: Expression, right: Expression) -> Expression:
         uw_left = early_unwrap(left)
         if isinstance(uw_left, BinaryOp) and uw_left.is_comparison():
             return uw_left.negated()
+    for a, b in ((left, right), (right, left)):
+        m = _extract_neg_cmp_mask(a)
+        ub = early_unwrap_ints(b)
+        if m is not None and isinstance(ub, Literal):
+            cmp_e, k_val = m
+            return TernaryOp(
+                cmp_e, Literal(k_val ^ ub.value), Literal(ub.value), type=Type.s32()
+            )
     return BinaryOp.int(left=left, op="^", right=right)
 
 
@@ -325,6 +419,15 @@ def handle_addi_mips(args: InstrArgs) -> Expression:
     if ref is not None and source_reg == Register("gp"):
         sym = args.stack_info.global_info.address_of_gsym(ref.sym.symbol_name)
         return add_imm(output_reg, sym, Literal(ref.offset), args)
+
+    raw_imm = args.raw_arg(2)
+    if isinstance(raw_imm, Macro) and raw_imm.macro_name in ("lo", "l"):
+        lo_ref = parse_symbol_ref(raw_imm.argument)
+        if lo_ref is not None and InstrArgs._is_pure_hi_base(
+            args.regs.get_raw(source_reg), lo_ref
+        ):
+            sym = args.stack_info.global_info.address_of_gsym(lo_ref.sym.symbol_name)
+            return add_imm(output_reg, sym, Literal(lo_ref.offset), args)
 
     return handle_addi(
         output_reg,
@@ -342,6 +445,14 @@ def handle_addi(
     imm: Expression,
     args: InstrArgs,
 ) -> Expression:
+    if (
+        args.count() >= 3
+        and isinstance((raw_imm := args.raw_arg(2)), Macro)
+        and raw_imm.macro_name in ("lo", "l")
+    ):
+        base_meta = args.regs.get_meta(source_reg)
+        if base_meta is not None:
+            base_meta.hi_consumed = True
     if imm == Literal(0):
         return source
 
@@ -411,7 +522,7 @@ def handle_addi_real(
         # Keep track of all local variables that we take addresses of.
         var = stack_info.get_stack_var(imm.value, store=False)
         if isinstance(var, LocalVar):
-            stack_info.add_local_var(var)
+            var.use()
         return AddressOf(var, type=var.type.reference())
     else:
         return add_imm(output_reg, source, imm, args)
@@ -467,14 +578,30 @@ def add_imm(
                 if target_size and imm.value % target_size == 0:
                     # Pointer addition.
                     return BinaryOp(
-                        left=source, op="+", right=as_intish(imm), type=source.type
+                        left=source,
+                        op="+",
+                        right=as_intish(imm),
+                        type=source.type,
+                        is_byte_ptr_add=True,
                     )
-        return BinaryOp(left=source, op="+", right=as_intish(imm), type=Type.ptr())
+        return BinaryOp(
+            left=source,
+            op="+",
+            right=as_intish(imm),
+            type=Type.ptr(),
+            is_byte_ptr_add=True,
+        )
     elif isinstance(source, Literal) and isinstance(imm, Literal):
         return Literal(source.value + imm.value)
     else:
-        # Regular binary addition.
-        return BinaryOp.intptr(left=source, op="+", right=imm)
+        # Regular binary addition (tag literal adds in case `source` becomes a pointer later).
+        return BinaryOp(
+            left=as_intptr(source),
+            op="+",
+            right=as_intptr(imm),
+            type=Type.intptr(),
+            is_byte_ptr_add=True,
+        )
 
 
 def handle_load(args: InstrArgs, type: Type) -> Expression:
@@ -735,6 +862,99 @@ def handle_conditional_move(args: InstrArgs, nonzero: bool) -> Expression:
     )
 
 
+def _extract_const_mul_factor(expr: Expression) -> Optional[Tuple[Expression, int]]:
+    """Recognize linear constant-multiplier shift-add trees (e.g. `((q << 12) - q) << 4) + q` -> `(q, 65521)`)."""
+    ex = early_unwrap_ints(expr)
+    if isinstance(ex, BinaryOp):
+        if ex.op == "*" and isinstance(early_unwrap_ints(ex.right), Literal):
+            return early_unwrap_ints(ex.left), early_unwrap_ints(ex.right).value  # type: ignore
+        if ex.op == "<<" and isinstance(early_unwrap_ints(ex.right), Literal):
+            sub = _extract_const_mul_factor(ex.left)
+            if sub is not None:
+                return sub[0], sub[1] << early_unwrap_ints(ex.right).value  # type: ignore
+            return early_unwrap_ints(ex.left), 1 << early_unwrap_ints(ex.right).value  # type: ignore
+        if ex.op in ("+", "-"):
+            lf = _extract_const_mul_factor(ex.left)
+            rf = _extract_const_mul_factor(ex.right)
+            if lf is None:
+                lf = (early_unwrap_ints(ex.left), 1)
+            if rf is None:
+                rf = (early_unwrap_ints(ex.right), 1)
+            if lf[0] == rf[0]:
+                coeff = lf[1] + rf[1] if ex.op == "+" else lf[1] - rf[1]
+                return lf[0], coeff
+    return None
+
+
+def _fold_modinv_exact_div(original_expr: BinaryOp) -> Optional[BinaryOp]:
+    """Fold GCC 2.95 modular-inverse pointer-diff division `(x * M) >> k` / `-(x * M) >> k` -> `x / denom`."""
+    shift = 0
+    inner_expr: Expression = original_expr
+    if (
+        original_expr.op == ">>"
+        and original_expr.type.is_signed()
+        and isinstance(early_unwrap_ints(original_expr.right), Literal)
+    ):
+        shift = early_unwrap_ints(original_expr.right).value  # type: ignore
+        if not (0 <= shift <= 15):
+            return None
+        inner_expr = early_unwrap_ints(original_expr.left)
+    elif original_expr.op != "*":
+        return None
+
+    neg = False
+    if isinstance(inner_expr, UnaryOp) and inner_expr.op == "-":
+        neg = True
+        inner_expr = early_unwrap_ints(inner_expr.expr)
+
+    if not isinstance(inner_expr, BinaryOp) or inner_expr.op != "*":
+        return None
+
+    mul_l = early_unwrap_ints(inner_expr.left)
+    mul_r = early_unwrap_ints(inner_expr.right)
+    if isinstance(mul_l, Literal) and not isinstance(mul_r, Literal):
+        x_expr: Expression = mul_r
+        m_lit = mul_l
+    elif isinstance(mul_r, Literal) and not isinstance(mul_l, Literal):
+        x_expr = mul_l
+        m_lit = mul_r
+    else:
+        return None
+
+    m_u32 = m_lit.value & 0xFFFFFFFF
+    if not (0x01000000 <= m_u32 <= 0xFEFFFFFF) or (m_u32 & 1) == 0:
+        return None
+
+    eff_m = ((-m_u32) if neg else m_u32) & 0xFFFFFFFF
+    inv = pow(eff_m, -1, 1 << 32)
+    inv_s = inv if inv < (1 << 31) else inv - (1 << 32)
+    if not (3 <= abs(inv_s) <= 4095):
+        return None
+
+    # Absorb any inner signed power-of-two shift `((x >> k_in) * M) >> k_out`
+    uw_x = early_unwrap_ints(x_expr)
+    if (
+        isinstance(uw_x, BinaryOp)
+        and uw_x.op == ">>"
+        and uw_x.type.is_signed()
+        and isinstance(early_unwrap_ints(uw_x.right), Literal)
+    ):
+        k_in = early_unwrap_ints(uw_x.right).value  # type: ignore
+        if 0 < k_in <= 12:
+            shift += k_in
+            x_expr = uw_x.left
+            uw_x = early_unwrap_ints(x_expr)
+
+    denom = abs(inv_s) << shift
+    if inv_s < 0:
+        if isinstance(uw_x, BinaryOp) and uw_x.op == "-":
+            x_expr = BinaryOp.intptr(uw_x.right, "-", uw_x.left)
+        else:
+            x_expr = UnaryOp.sint("-", x_expr)
+
+    return BinaryOp.int(left=x_expr, op="/", right=Literal(denom))
+
+
 def fold_divmod(original_expr: BinaryOp) -> BinaryOp:
     """
     Return a new BinaryOp instance if this one can be simplified to a single / or % op.
@@ -748,11 +968,15 @@ def fold_divmod(original_expr: BinaryOp) -> BinaryOp:
     This optimization is also used by MWCC and modern compilers (but not IDO).
     """
     mult_high_ops = ("MULT_HI", "MULTU_HI")
-    possible_match_ops = mult_high_ops + ("-", "+", ">>")
+    possible_match_ops = mult_high_ops + ("-", "+", ">>", "*")
 
     # Only operate on integer expressions of certain operations
     if original_expr.is_floating() or original_expr.op not in possible_match_ops:
         return original_expr
+
+    if original_expr.op == "*":
+        modinv_res = _fold_modinv_exact_div(original_expr)
+        return modinv_res if modinv_res is not None else original_expr
 
     # Use `early_unwrap_ints` instead of `early_unwrap` to ignore Casts to integer types
     # Although this discards some extra type information, this function largely ignores
@@ -783,7 +1007,7 @@ def fold_divmod(original_expr: BinaryOp) -> BinaryOp:
             silent=True,
         )
 
-    # Fold `/` with `>>`: ((x / N) >> M) --> x / (N << M)
+    # Fold `/` (and `-(x / N)`) with `>>`: ((x / N) >> M) --> x / (N << M)
     # NB: If x is signed, this is only correct if there is a sign-correcting subtraction term
     if (
         isinstance(left_expr, BinaryOp)
@@ -799,8 +1023,49 @@ def fold_divmod(original_expr: BinaryOp) -> BinaryOp:
                 op="/",
                 right=Literal(new_denom),
             )
+    if (
+        isinstance(left_expr, UnaryOp)
+        and left_expr.op == "-"
+        and expr.op == ">>"
+        and isinstance(right_expr, Literal)
+    ):
+        inner_div = early_unwrap_ints(left_expr.expr)
+        if (
+            isinstance(inner_div, BinaryOp)
+            and inner_div.op == "/"
+            and isinstance(inner_div.right, Literal)
+        ):
+            new_denom = inner_div.right.value << right_expr.value
+            if new_denom < (1 << 32):
+                div_lhs = early_unwrap_ints(inner_div.left)
+                if isinstance(div_lhs, UnaryOp) and div_lhs.op == "-":
+                    neg_lhs: Expression = div_lhs.expr
+                elif isinstance(div_lhs, BinaryOp) and div_lhs.op == "-":
+                    neg_lhs = BinaryOp.intptr(div_lhs.right, "-", div_lhs.left)
+                else:
+                    neg_lhs = UnaryOp.sint("-", inner_div.left)
+                return BinaryOp.int(
+                    left=neg_lhs,
+                    op="/",
+                    right=Literal(new_denom),
+                )
 
-    # Detect `%`: (x - ((x / y) * y)) --> x % y
+    # Detect `%`: (x - ((x / y) * y)) or `(x - shift_add(x / y, y))` --> x % y
+    if expr.op == "-":
+        sa = _extract_const_mul_factor(right_expr)
+        if sa is not None and sa[1] > 1:
+            div_expr = early_unwrap_ints(sa[0])
+            mod_val = sa[1]
+            if (
+                isinstance(div_expr, BinaryOp)
+                and early_unwrap_ints(div_expr.left) == left_expr
+                and isinstance(early_unwrap_ints(div_expr.right), Literal)
+            ):
+                d_val = early_unwrap_ints(div_expr.right).value  # type: ignore
+                if (div_expr.op == "/" and d_val == mod_val) or (
+                    div_expr.op == ">>" and (1 << d_val) == mod_val
+                ):
+                    return BinaryOp.int(left=left_expr, op="%", right=Literal(mod_val))
     if expr.op == "-" and isinstance(right_expr, BinaryOp) and right_expr.op == "*":
         div_expr = early_unwrap_ints(right_expr.left)
         mod_base = early_unwrap_ints(right_expr.right)
@@ -936,13 +1201,20 @@ def fold_divmod(original_expr: BinaryOp) -> BinaryOp:
         return None
 
     if expr.op in mult_high_ops and isinstance(right_expr, Literal):
-        denom = round_div(1 << (32 + divisor_shift), right_expr.value)
+        m_val = right_expr.value
+        if m_val < 0 and (expr.op == "MULTU_HI" or divisor_shift > 0):
+            m_val &= 0xFFFFFFFF
+        denom = round_div(1 << (32 + divisor_shift), m_val)
         if denom is not None:
             return BinaryOp.int(
                 left=left_expr,
                 op="/",
                 right=Literal(denom),
             )
+
+    modinv_res = _fold_modinv_exact_div(original_expr)
+    if modinv_res is not None:
+        return modinv_res
 
     return original_expr
 
@@ -1265,7 +1537,13 @@ def handle_add_real(
     elif rhs.type.is_pointer_or_array():
         type = Type.ptr()
 
-    expr = BinaryOp(left=as_intptr(lhs), op="+", right=as_intptr(rhs), type=type)
+    expr = BinaryOp(
+        left=as_intptr(lhs),
+        op="+",
+        right=as_intptr(rhs),
+        type=type,
+        is_byte_ptr_add=True,
+    )
     folded_expr = fold_mul_chains(expr)
     if isinstance(folded_expr, BinaryOp):
         folded_expr = fold_divmod(folded_expr)

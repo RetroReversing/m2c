@@ -189,7 +189,7 @@ void test_s32_mod(s32 d) {
     foo(sp8 % 29);
     foo(sp8 % 30);
     foo(sp8 % 31);
-    foo(sp8 - ((sp8 / 32) << 5));
+    foo(sp8 % 32);
     foo(sp8 % 33);
     foo(sp8 % 100);
     foo(sp8 % 255);
@@ -204,7 +204,7 @@ void test_s32_mod(s32 d) {
     foo(sp8 - ((temp_r0 + (temp_r0 >> 0x1FU)) * 0x3FFFFFFE));
     temp_r3 = sp8 / 1073741822;
     foo(sp8 - ((temp_r3 + (temp_r3 >> 0x1FU)) * 0x3FFFFFFF));
-    foo(sp8 - ((sp8 / 1073741824) << 0x1E));
+    foo(sp8 % 1073741824);
     temp_r0_2 = sp8 / 1073741824;
     foo(sp8 - ((temp_r0_2 + (temp_r0_2 >> 0x1FU)) * 0x40000001));
     temp_r0_3 = sp8 / 2147483648;
@@ -302,7 +302,7 @@ void test_u32_div(u32 u) {
     foo(sp8 / 10000000);
     foo(sp8 / 100000000);
     foo(sp8 >> 0x1EU);
-    foo((u32) MULTU_HI(-3, sp8) >> 0x1EU);
+    foo(sp8 / 1073741825);
     temp_r3_10 = sp8 / 858993459;
     foo((u32) (((u32) (sp8 - temp_r3_10) >> 1U) + temp_r3_10) >> 0x1EU);
     temp_r3_11 = sp8 / 1431655765;
@@ -384,7 +384,7 @@ void test_u32_mod(u32 u) {
     foo(sp8 % 10000000);
     foo(sp8 % 100000000);
     foo(sp8 & 0x3FFFFFFF);
-    foo(sp8 - (((u32) MULTU_HI(-3, sp8) >> 0x1EU) * 0x40000001));
+    foo(sp8 % 1073741825);
     temp_r3_10 = sp8 / 858993459;
     foo(sp8 - (((u32) (((u32) (sp8 - temp_r3_10) >> 1U) + temp_r3_10) >> 0x1EU) * 0x7FFFFFFE));
     temp_r4 = sp8 / 1431655765;
